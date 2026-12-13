@@ -24,11 +24,10 @@ class Settings(BaseSettings):
     fake_failure_rate: float = Field(default=0.0, ge=0, le=1)
     fake_latency_ms: int = Field(default=0, ge=0)
 
-    # pgbaton's outbox dispatchers. A dispatcher records a batch, and claims the next,
-    # only once every send in it has finished, so one slow send holds up its whole
-    # batch. Several small-batch dispatchers per worker keep deliveries flowing.
-    dispatchers: int = Field(default=8, ge=1, le=64)
-    dispatcher_batch_size: int = Field(default=10, ge=1)
+    # pgbaton's outbox dispatcher: up to `concurrency` sends in flight per worker, at
+    # most `batch_size` claimed per query.
+    dispatcher_concurrency: int = Field(default=50, ge=1)
+    dispatcher_batch_size: int = Field(default=50, ge=1)
     dispatcher_interval_seconds: float = Field(default=0.25, gt=0)
     dispatcher_lease_seconds: float = Field(default=60, gt=0)
     dispatcher_timeout_seconds: float = Field(default=30, gt=0)

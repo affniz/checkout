@@ -111,7 +111,6 @@ async def scalar(runtime: Runtime, sql: str, params: Any = None) -> Any:
 async def running_workers(runtime: Runtime, http: httpx.AsyncClient, count: int = 1) -> AsyncIterator[list[Worker]]:
     workers = [Worker(runtime, http, scheduler=False) for _ in range(count)]
     tasks = [asyncio.create_task(w.run()) for w in workers]
-    await asyncio.sleep(0)  # let them start: Dispatcher.run() clears a stop requested earlier
     try:
         yield workers
     finally:

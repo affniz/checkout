@@ -72,6 +72,27 @@ async def test_transient_billing_failures_still_produce_one_invoice(runtime, fak
     assert (await read_order(runtime, order["id"]))["billingInvoiceId"] == fake.invoices[0]["invoiceId"]
 
 
+async def test_a_slow_send_does_not_hold_up_the_others(runtime, fake, run_until_idle):
+    # The billing call hangs until the HTTP timeout (1 s). The order's other messages are
+    # recorded as delivered while it hangs, not when it gives up.
+    fake.inject_fault("billing", "timeout")
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
+    await run_until_idle()
+
+    rows = await query(runtime, """
+        SELECT o.destination, o.delivered_at, a.finished_at
+          FROM pgbaton.outbox o JOIN delivery_attempts a ON a.message_id = o.id AND a.attempt = 1
+         WHERE o.key = %s
+    """, (order["id"],))
+    by_type = {r["destination"]: r for r in rows}
+    billing_gave_up = by_type["sync_billing"]["finished_at"]
+    for name in ("reserve_stock", "send_confirmation_email", "notify_warehouse"):
+        assert by_type[name]["delivered_at"] < billing_gave_up, name
+        assert by_type[name]["finished_at"] < billing_gave_up, name
+    assert await attempt_outcomes(runtime, (await jobs_by_type(runtime, order["id"]))["sync_billing"]["id"]) \
+        == ["retry", "succeeded"]
+
+
 async def test_a_rejected_request_fails_at_once(runtime, fake, run_until_idle):
     fake.inject_fault("email", "reject")  # 400: retrying can't help
     order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))

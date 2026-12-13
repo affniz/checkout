@@ -159,6 +159,7 @@ td.err.problem { color: var(--text-primary); }
 td.err { color: var(--text-secondary); width: 100%; max-width: 0; min-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 tbody tr:hover { background: var(--hover-wash); }
 .empty { color: var(--text-secondary); padding: 12px 0; display: flex; align-items: center; gap: 8px; }
+.empty .icon { width: 16px; height: 16px; flex: none; }
 
 /* Thin segmented bar (status split per job type) */
 .segbar { display: flex; gap: 2px; height: 8px; min-width: 160px; border-radius: 4px; overflow: hidden; }

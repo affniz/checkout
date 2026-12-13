@@ -28,32 +28,27 @@ class Worker:
         self.runtime = runtime
         self.id = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         services = ServiceClient(http, s.services_url, s.http_timeout_seconds)
-        # Several dispatchers share the pool; SKIP LOCKED gives each its own batch.
-        self.dispatchers = [
-            build_dispatcher(
-                runtime.pool, services, worker_id=self.id, retry=s.retry_policy(),
-                interval=s.dispatcher_interval_seconds, batch_size=s.dispatcher_batch_size,
-                lease=s.dispatcher_lease_seconds, timeout=s.dispatcher_timeout_seconds,
-                reservation_wait_seconds=s.reservation_wait_seconds,
-            )
-            for _ in range(s.dispatchers)
-        ]
+        self.dispatcher = build_dispatcher(
+            runtime.pool, services, worker_id=self.id, retry=s.retry_policy(),
+            concurrency=s.dispatcher_concurrency, batch_size=s.dispatcher_batch_size,
+            interval=s.dispatcher_interval_seconds, lease=s.dispatcher_lease_seconds,
+            timeout=s.dispatcher_timeout_seconds, reservation_wait_seconds=s.reservation_wait_seconds,
+        )
         self.scheduler = build_scheduler(runtime.pool, interval=s.scheduler_interval_seconds) if scheduler else None
         self._stop = asyncio.Event()
 
     async def run(self) -> None:
-        """Run until stop(). In-flight deliveries and jobs finish first."""
-        self._stop.clear()
-        log.info("worker %s: %d dispatchers delivering %s", self.id, len(self.dispatchers),
-                 ", ".join(self.dispatchers[0].handlers))
-        tasks = [*(d.run() for d in self.dispatchers), self._heartbeat()]
+        """Run until stop(). In-flight deliveries and jobs finish first. A stop() that
+        comes before run() still counts."""
+        log.info("worker %s: up to %d deliveries in flight, for %s", self.id, self.dispatcher.concurrency,
+                 ", ".join(self.dispatcher.handlers))
+        tasks = [self.dispatcher.run(), self._heartbeat()]
         if self.scheduler:
             tasks.append(self.scheduler.run())
         await asyncio.gather(*tasks)
 
     def stop(self) -> None:
-        for d in self.dispatchers:
-            d.stop()
+        self.dispatcher.stop()
         if self.scheduler:
             self.scheduler.stop()
         self._stop.set()
@@ -71,3 +66,4 @@ class Worker:
                 log.exception("worker heartbeat failed")
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), self.runtime.settings.heartbeat_seconds)
+        self._stop.clear()

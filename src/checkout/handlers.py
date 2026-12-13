@@ -1,8 +1,8 @@
 """Outbox handlers for the four side effects of an order.
 
-pgbaton's Dispatcher claims due messages (FOR UPDATE SKIP LOCKED, with a lease), calls
-the handler for each message's destination with no transaction open, and then records
-the outcome:
+pgbaton's Dispatcher claims due messages (FOR UPDATE SKIP LOCKED, with a lease) and keeps
+up to `concurrency` sends in flight. It calls the handler for each message's destination
+with no transaction open, and records each outcome as soon as its send finishes:
   - the handler returns: the message is delivered;
   - it raises PermanentFailure: the message is failed at once;
   - it raises anything else: retried after the next delay of the retry policy, and
@@ -22,7 +22,9 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from pgbaton import Dispatcher, Message, PermanentFailure, RetryPolicy
+from pgbaton import Attempt, Dispatcher, Message, PermanentFailure, RetryPolicy
+from pgbaton.outbox import AttemptHook
+from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
 from checkout.orders import NOTIFY_WAREHOUSE, RESERVE_STOCK, SEND_CONFIRMATION_EMAIL, SYNC_BILLING
@@ -37,26 +39,21 @@ class WaitingForReservation(Exception):
     """The order's stock isn't reserved yet. Retried."""
 
 
-class HandlerTimeout(Exception):
-    """The handler ran out of time. Retried."""
-
-
 def build_dispatcher(
     pool: AsyncConnectionPool,
     services: ServiceClient,
     *,
     worker_id: str,
     retry: RetryPolicy,
-    interval: float = 1.0,
+    concurrency: int = 50,
     batch_size: int = 50,
+    interval: float = 1.0,
     lease: float = 60.0,
     timeout: float = 30.0,
     reservation_wait_seconds: float = 3.0,
 ) -> Dispatcher:
-    dispatcher = Dispatcher(pool, interval=interval, batch_size=batch_size, lease=lease,
-                            timeout=timeout, retry=retry)
-    # Our own timeout fires first, so a slow handler still gets its attempt recorded.
-    handler_timeout = timeout * 0.9
+    dispatcher = Dispatcher(pool, concurrency=concurrency, batch_size=batch_size, interval=interval,
+                            lease=lease, timeout=timeout, retry=retry, on_attempt=attempt_logger(worker_id))
 
     async def reserve_stock(message: Message) -> None:
         await reserve_stock_for_order(pool, message.payload["order_id"])
@@ -106,17 +103,15 @@ def build_dispatcher(
         (NOTIFY_WAREHOUSE, notify_warehouse),
         (SYNC_BILLING, sync_billing),
     ]:
-        dispatcher.add_handler(name, recorded(fn, pool, worker_id=worker_id, retry=retry,
-                                              timeout=handler_timeout))
+        dispatcher.add_handler(name, mark_started(fn, pool, worker_id=worker_id))
     return dispatcher
 
 
-def recorded(fn: Handler, pool: AsyncConnectionPool, *, worker_id: str, retry: RetryPolicy,
-             timeout: float) -> Handler:
-    """Wrap a handler so every attempt is logged in delivery_attempts.
+def mark_started(fn: Handler, pool: AsyncConnectionPool, *, worker_id: str) -> Handler:
+    """Wrap a handler so each attempt gets a delivery_attempts row when it starts.
 
-    The outcome is classified the way the Dispatcher will record it: PermanentFailure,
-    or any failure on the last attempt, is "dead"; any other failure is "retry".
+    pgbaton reports an attempt only once it has finished (on_attempt, below), so this
+    row is what shows a delivery in flight, and one cut short by a worker that died.
     """
 
     async def handler(message: Message) -> None:
@@ -129,41 +124,46 @@ def recorded(fn: Handler, pool: AsyncConnectionPool, *, worker_id: str, retry: R
                 " WHERE message_id = %s AND finished_at IS NULL",
                 (message.id,),
             )
-            cur = await conn.execute(
+            await conn.execute(
                 "INSERT INTO delivery_attempts (message_id, destination, order_id, attempt, worker_id)"
-                " VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                " VALUES (%s, %s, %s, %s, %s)",
                 (message.id, message.destination, message.key, message.attempt, worker_id),
             )
-            attempt_id = (await cur.fetchone())["id"]
-        started = time.monotonic()
-        outcome, error = "retry", "cancelled"
-        try:
-            scope = asyncio.timeout(timeout)
-            try:
-                async with scope:
-                    await fn(message)
-            except TimeoutError:
-                if scope.expired():
-                    raise HandlerTimeout(f"timed out after {timeout:g}s") from None
-                raise
-            outcome, error = "succeeded", None
-        except PermanentFailure as exc:
-            outcome, error = "dead", _describe(exc)
-            raise
-        except Exception as exc:
-            outcome = "dead" if message.attempt >= retry.max_attempts else "retry"
-            error = _describe(exc)
-            raise
-        finally:
-            async with pool.connection() as conn:
-                await conn.execute(
-                    "UPDATE delivery_attempts SET finished_at = now(), outcome = %s, error = %s,"
-                    " duration_ms = %s WHERE id = %s",
-                    (outcome, error[:1000] if error else None, (time.monotonic() - started) * 1000, attempt_id),
-                )
+        await fn(message)
 
     handler.__name__ = getattr(fn, "__name__", "handler")
     return handler
+
+
+# pgbaton's status for the message after an attempt -> the attempt's outcome.
+OUTCOMES = {"delivered": "succeeded", "pending": "retry", "failed": "dead"}
+
+
+def attempt_logger(worker_id: str) -> AttemptHook:
+    """pgbaton's on_attempt hook: finish the attempt's row. It runs in the transaction
+    that records the message's outcome, so the two commit together."""
+
+    async def on_attempt(conn: AsyncConnection, attempt: Attempt) -> None:
+        m = attempt.message
+        values = {"outcome": OUTCOMES[attempt.status], "error": attempt.error,
+                  "duration_ms": attempt.duration * 1000, "message_id": m.id, "attempt": m.attempt}
+        cur = await conn.execute(
+            "UPDATE delivery_attempts SET finished_at = now(), outcome = %(outcome)s, error = %(error)s,"
+            " duration_ms = %(duration_ms)s"
+            " WHERE message_id = %(message_id)s AND attempt = %(attempt)s AND finished_at IS NULL",
+            values,
+        )
+        if cur.rowcount == 0:  # the start row wasn't written (say, the database blipped)
+            await conn.execute(
+                "INSERT INTO delivery_attempts (message_id, destination, order_id, attempt, worker_id,"
+                " started_at, finished_at, outcome, error, duration_ms)"
+                " VALUES (%(message_id)s, %(destination)s, %(order_id)s, %(attempt)s, %(worker_id)s,"
+                " %(started_at)s, now(), %(outcome)s, %(error)s, %(duration_ms)s)",
+                {**values, "destination": m.destination, "order_id": m.key, "worker_id": worker_id,
+                 "started_at": attempt.started_at},
+            )
+
+    return on_attempt
 
 
 async def reserve_stock_for_order(pool: AsyncConnectionPool, order_id: str) -> None:
@@ -259,7 +259,3 @@ async def _store(pool: AsyncConnectionPool, order_pk: int, column: str, value: s
 def money(cents: int) -> str:
     return f"${cents / 100:,.2f}"
 
-
-def _describe(exc: BaseException) -> str:
-    text = str(exc)
-    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__

@@ -217,8 +217,7 @@ async def _recent_failures(conn: AsyncConnection, params: dict[str, Any]) -> lis
 
 async def _recent_orders(conn: AsyncConnection) -> list[dict[str, Any]]:
     orders = await _rows(conn, """
-        SELECT public_id, customer_email, total_cents, currency, created_at, completed_at, stock_status,
-               email_message_id, warehouse_shipment_id, billing_invoice_id
+        SELECT public_id, customer_email, total_cents, currency, created_at, completed_at
           FROM orders ORDER BY id DESC LIMIT 12
     """)
     messages = await jobs_by_order(conn, [o["public_id"] for o in orders])
@@ -229,19 +228,11 @@ async def _recent_orders(conn: AsyncConnection) -> list[dict[str, Any]]:
             "id": o["public_id"], "customerEmail": o["customer_email"], "totalCents": o["total_cents"],
             "currency": o["currency"], "createdAt": _iso(o["created_at"]),
             "status": derive_order_status(o["completed_at"] is not None, [m["status"] for m in mine.values()]),
-            "jobs": [{"type": name, "status": "done" if _effect_recorded(o, name) else _state(mine.get(name)),
+            "jobs": [{"type": name, "status": _state(mine.get(name)),
                       "attempts": mine[name]["attempts"] if name in mine else 1}
                      for name in JOB_NAMES],
         })
     return out
-
-
-def _effect_recorded(order: dict[str, Any], job: str) -> bool:
-    """Whether the job's side effect is already on the order. pgbaton marks a message
-    delivered only once its whole batch has finished, so the order can be ahead of it."""
-    column = {"reserve_stock": "stock_status", "send_confirmation_email": "email_message_id",
-              "notify_warehouse": "warehouse_shipment_id", "sync_billing": "billing_invoice_id"}[job]
-    return order[column] == "reserved" if column == "stock_status" else order[column] is not None
 
 
 async def _stock(conn: AsyncConnection) -> list[dict[str, Any]]:

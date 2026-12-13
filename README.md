@@ -13,12 +13,12 @@ transaction. Each message goes to its own destination:
 | `notify_warehouse` | Creates the shipment at the warehouse |
 | `sync_billing` | Creates the invoice in the (fake) billing API |
 
-Either the order and all four messages are committed, or none of them are. pgbaton
-dispatchers then deliver the messages, with retries. The `Idempotency-Key` header on
+Either the order and all four messages are committed, or none of them are. pgbaton's
+dispatcher then delivers the messages, with retries. The `Idempotency-Key` header on
 `POST /orders` is pgbaton's too, and so are the scheduled jobs that prune old data and
 alert when orders need attention. A dashboard at `/dashboard` shows all of it live.
 
-Stack: Python 3.11+, FastAPI, psycopg 3, pgbaton 0.1.1 and PostgreSQL 13+.
+Stack: Python 3.11+, FastAPI, psycopg 3, pgbaton 0.2.0 and PostgreSQL 13+.
 
 ## Run it
 
@@ -69,7 +69,7 @@ starting more.
 | `checkout migrate` | pgbaton's tables (`pgbaton.ainstall`), then this app's. Safe to run again |
 | `checkout seed` | Sample products (idempotent) |
 | `checkout api` | HTTP API and dashboard on `$PORT` |
-| `checkout worker` | pgbaton dispatchers and scheduler; SIGTERM finishes in-flight work, then exits |
+| `checkout worker` | pgbaton dispatcher and scheduler; SIGTERM finishes in-flight work, then exits |
 | `checkout fake-services` | Fake email, warehouse and billing APIs on `$FAKE_SERVICES_PORT` |
 | `checkout dev` | All of the above in one process |
 | `checkout simulate` | Checkout traffic against a running API |
@@ -149,10 +149,11 @@ then gets its stored response. Inside, `place_order`:
 
 If anything raises, the order, its messages and the key's claim all roll back.
 
-**Delivery.** `checkout worker` runs several pgbaton `Dispatcher`s (8 by default),
-each with the four handlers. A dispatcher claims a batch of due messages with
-`FOR UPDATE SKIP LOCKED` and a lease, calls the handlers with no transaction open,
-then records every outcome:
+**Delivery.** `checkout worker` runs a pgbaton `Dispatcher` with the four handlers.
+It claims due messages with `FOR UPDATE SKIP LOCKED` and a lease, and keeps up to
+`DISPATCHER_CONCURRENCY` sends (50) in flight, claiming more as slots free up. Handlers
+run with no transaction open, and each outcome is recorded as soon as its send finishes,
+so a slow send holds up nothing else:
 
 | Handler | pgbaton does |
 | --- | --- |
@@ -160,14 +161,7 @@ then records every outcome:
 | raises `PermanentFailure`, e.g. a 4xx from a service, or no stock | `failed` at once |
 | raises anything else: timeouts, network errors, 5xx/408/429, still waiting for stock | Retries after the next delay (5 s, 30 s, 2 min … ±20% by default), then `failed` after the last attempt |
 
-A dispatcher that dies loses its lease, and another one retries the message.
-
-A dispatcher records its batch, and claims the next, only once every send in the
-batch has finished, so one slow send holds up its whole batch. Several small-batch
-dispatchers per worker keep deliveries flowing. In a test with 15% of service calls
-failing, one dispatcher with batches of 50 fell behind at 5 orders/s, with a median
-of 12 s from checkout to done. Eight dispatchers with batches of 10 kept up, with a
-median of 0.3 s.
+A worker that dies loses its leases, and another worker retries those messages.
 
 **Ordering without dependencies.** pgbaton has no "deliver B after A", so the email,
 warehouse and billing handlers wait for the order's stock reservation. They poll for
@@ -186,9 +180,14 @@ A crash in between means the message is delivered again, so every handler is ide
   gets the same invoice back, and the tests check there's exactly one.
 
 **Attempt history.** pgbaton keeps only the latest attempt count and error on a
-message, so each handler is wrapped to log every attempt in `delivery_attempts`. That
-log feeds the dashboard's chart, failure rates and run times. An attempt left
-unfinished by a worker that died is closed when its message is claimed again.
+message, so every attempt is also logged in `delivery_attempts`, which feeds the
+dashboard's chart, failure rates and run times:
+- A row is written when a send starts, which is how the dashboard shows deliveries in
+  flight.
+- pgbaton's `on_attempt` hook finishes the row with the outcome, error and run time, in
+  the same transaction that records the message's outcome, so the two always agree.
+- An attempt cut short by a worker that died is never reported by pgbaton; its row is
+  closed when the message is claimed again.
 
 **Order status** is read from the order itself, so pruning delivered messages doesn't
 lose it:
@@ -215,8 +214,8 @@ across all workers and is recorded in `pgbaton.job_runs`.
 | `ADMIN_TOKEN` | unset | Protects `/admin/*` |
 | `SERVICES_URL` | `http://127.0.0.1:4010` | Base URL of the email, warehouse and billing APIs |
 | `HTTP_TIMEOUT_SECONDS` | `5` | Per external call |
-| `DISPATCHERS` | `8` | pgbaton dispatchers per worker |
-| `DISPATCHER_BATCH_SIZE` | `10` | Messages per claim |
+| `DISPATCHER_CONCURRENCY` | `50` | Most sends in flight per worker |
+| `DISPATCHER_BATCH_SIZE` | `50` | Most messages claimed per query |
 | `DISPATCHER_INTERVAL_SECONDS` | `0.25` | Poll interval when nothing is due |
 | `DISPATCHER_LEASE_SECONDS` / `DISPATCHER_TIMEOUT_SECONDS` | `60` / `30` | The timeout must be shorter than the lease |
 | `RETRY_DELAYS` | pgbaton's default | Seconds after each failed attempt, e.g. `1,3,10` (4 attempts) |
@@ -234,10 +233,7 @@ Settings can also go in a `.env` file.
   delayed, the others use up attempts waiting.
 - **Local writes are idempotent, not exactly-once.** A handler's database work and
   pgbaton's "delivered" are separate commits.
-- **The outbox can lag the order.** A message shows `pending` until its whole batch
-  is recorded, even if its side effect is done. The order's status and the dashboard's
-  job dots follow the order, which is updated first.
-- **This app adds two indexes to `pgbaton.outbox`** (by `key`, and failed by `key`),
-  because orders look their messages up by key.
+- **This app adds an index to `pgbaton.outbox`** for failed messages, which the
+  dashboard and the alert look up by order.
 - **The external services are fakes.** `services.py` is the only place to change for
   real ones, as long as they accept an idempotency key.

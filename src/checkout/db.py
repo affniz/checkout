@@ -93,9 +93,10 @@ CREATE TABLE IF NOT EXISTS workers (
     last_seen  timestamptz NOT NULL DEFAULT now()
 );
 
--- Orders find their messages by outbox key (the order id). pgbaton indexes only due
--- pending messages, so add lookups by key, and a small one for failed messages.
-CREATE INDEX IF NOT EXISTS checkout_outbox_key_idx ON pgbaton.outbox (key);
+-- Orders find their messages by outbox key (the order id), which pgbaton indexes. Add a
+-- small index for failed messages, which the dashboard and the alert look for. (Before
+-- pgbaton 0.2.0 this app indexed the key itself.)
+DROP INDEX IF EXISTS pgbaton.checkout_outbox_key_idx;
 CREATE INDEX IF NOT EXISTS checkout_outbox_failed_idx ON pgbaton.outbox (key) WHERE status = 'failed';
 """
 

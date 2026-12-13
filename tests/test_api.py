@@ -107,15 +107,3 @@ async def test_admin_validation(api):
     assert (await api.post("/admin/products/MUG-001/restock", json={"quantity": 0})).status_code == 400
     assert (await api.post("/admin/products/NOPE/restock", json={"quantity": 1})).status_code == 404
     assert (await api.get("/admin/jobs", params={"status": "bogus"})).status_code == 400
-
-
-async def test_job_dots_follow_the_order_not_the_lagging_outbox(api, runtime):
-    # pgbaton marks a message delivered once its whole batch finishes; the order's own
-    # record of the side effect comes first, and the dashboard follows that.
-    order = (await api.post("/orders", json=order_body(("MUG-001", 1)))).json()
-    async with runtime.pool.connection() as conn:
-        await conn.execute("UPDATE orders SET email_message_id = 'msg_1' WHERE public_id = %s", (order["id"],))
-    shown = (await api.get("/admin/stats")).json()["recentOrders"][0]
-    assert {j["type"]: j["status"] for j in shown["jobs"]} == {
-        "reserve_stock": "pending", "send_confirmation_email": "done",
-        "notify_warehouse": "pending", "sync_billing": "pending"}
