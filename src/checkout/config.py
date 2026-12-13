@@ -2,16 +2,18 @@
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from pgrelay.config.settings import Settings as PgRelaySettings
+from pgbaton import RetryPolicy
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/checkout"
+    # A libpq connection string or URL, used by psycopg and pgbaton alike.
+    database_url: str = "postgresql://postgres:postgres@localhost:5432/checkout"
+    db_pool_size: int = Field(default=30, ge=4)
     port: int = 3000
     admin_token: str | None = None
 
@@ -22,33 +24,45 @@ class Settings(BaseSettings):
     fake_failure_rate: float = Field(default=0.0, ge=0, le=1)
     fake_latency_ms: int = Field(default=0, ge=0)
 
-    # PgRelay queue and worker.
-    queue_name: str = "orders"
-    job_max_attempts: int = Field(default=8, ge=1, le=100)
-    job_timeout_seconds: int = Field(default=30, ge=1, le=120)
-    worker_concurrency: int = Field(default=8, ge=1, le=256)
-    worker_poll_interval_seconds: float = Field(default=0.25, ge=0.05, le=60)
-    worker_lease_seconds: int = Field(default=30, ge=5, le=3600)
-    retry_base_seconds: int = Field(default=1, ge=1)
-    retry_max_seconds: int = Field(default=300, ge=1)
-    # How long a confirmation / warehouse / billing job waits in-process for the
+    # pgbaton's outbox dispatchers. A dispatcher records a batch, and claims the next,
+    # only once every send in it has finished, so one slow send holds up its whole
+    # batch. Several small-batch dispatchers per worker keep deliveries flowing.
+    dispatchers: int = Field(default=8, ge=1, le=64)
+    dispatcher_batch_size: int = Field(default=10, ge=1)
+    dispatcher_interval_seconds: float = Field(default=0.25, gt=0)
+    dispatcher_lease_seconds: float = Field(default=60, gt=0)
+    dispatcher_timeout_seconds: float = Field(default=30, gt=0)
+    # Seconds to wait after failed attempt 1, 2, ...; the attempt after the last delay
+    # is the final one. Empty means pgbaton's default (8 attempts over about 9 hours).
+    retry_delays: str = ""
+    retry_jitter: float = Field(default=0.2, ge=0, lt=1)
+
+    # pgbaton's scheduler: seconds between checks for due jobs.
+    scheduler_interval_seconds: float = Field(default=15, gt=0)
+
+    # How long a confirmation / warehouse / billing delivery waits in-process for the
     # order's stock reservation before giving up the attempt and retrying later.
     reservation_wait_seconds: float = Field(default=3.0, ge=0)
+    heartbeat_seconds: float = Field(default=5.0, gt=0)
 
-    def pgrelay(self) -> PgRelaySettings:
-        """PgRelay settings derived from ours, so one DATABASE_URL configures everything."""
-        return PgRelaySettings(
-            database_url=self.database_url,
-            worker_queues=self.queue_name,
-            worker_concurrency=self.worker_concurrency,
-            worker_batch_size=self.worker_concurrency,
-            worker_poll_interval_seconds=self.worker_poll_interval_seconds,
-            worker_lease_seconds=self.worker_lease_seconds,
-            retry_base_seconds=self.retry_base_seconds,
-            retry_max_seconds=self.retry_max_seconds,
-            db_pool_size=self.worker_concurrency + 4,
-            db_max_overflow=4,
-        )
+    @field_validator("retry_delays")
+    @classmethod
+    def _delays_are_numbers(cls, value: str) -> str:
+        _parse_delays(value)
+        return value
+
+    def retry_policy(self) -> RetryPolicy:
+        delays = _parse_delays(self.retry_delays)
+        return RetryPolicy(jitter=self.retry_jitter) if delays is None else RetryPolicy(delays, self.retry_jitter)
+
+
+def _parse_delays(value: str) -> tuple[float, ...] | None:
+    if not value.strip():
+        return None
+    delays = tuple(float(part) for part in value.split(","))
+    if any(d < 0 for d in delays):
+        raise ValueError("retry delays must be zero or more seconds")
+    return delays
 
 
 @lru_cache

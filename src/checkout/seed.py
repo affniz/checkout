@@ -1,7 +1,4 @@
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-from checkout.models import Product
+from psycopg_pool import AsyncConnectionPool
 
 SAMPLE_PRODUCTS = [
     {"sku": "MUG-001", "name": "Ceramic mug", "price_cents": 1200, "stock_on_hand": 50},
@@ -11,10 +8,15 @@ SAMPLE_PRODUCTS = [
 ]
 
 
-async def seed_products(session_factory: async_sessionmaker[AsyncSession], products=SAMPLE_PRODUCTS) -> int:
+async def seed_products(pool: AsyncConnectionPool, products: list[dict] = SAMPLE_PRODUCTS) -> int:
     """Insert sample products; existing SKUs are left untouched. Returns rows inserted."""
-    async with session_factory() as session, session.begin():
-        result = await session.execute(
-            insert(Product).values(products).on_conflict_do_nothing(index_elements=["sku"]).returning(Product.id)
-        )
-        return len(result.all())
+    inserted = 0
+    async with pool.connection() as conn, conn.transaction():
+        for p in products:
+            cur = await conn.execute(
+                "INSERT INTO products (sku, name, price_cents, stock_on_hand)"
+                " VALUES (%(sku)s, %(name)s, %(price_cents)s, %(stock_on_hand)s) ON CONFLICT (sku) DO NOTHING",
+                p,
+            )
+            inserted += cur.rowcount
+    return inserted

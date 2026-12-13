@@ -70,7 +70,7 @@
           <div class="card-head">
             <div>
               <h2 id="dead-title">Dead jobs</h2>
-              <p class="subtle">Failed permanently or ran out of attempts. Fix the cause, then retry.</p>
+              <p class="subtle">Failed outbox messages: a permanent error, or out of attempts. Fix the cause, then retry.</p>
             </div>
           </div>
           <div class="table-wrap" id="dead"></div>
@@ -112,12 +112,22 @@
           <div class="card-head">
             <div>
               <h2 id="workers-title">Workers</h2>
-              <p class="subtle">Workers with a PgRelay heartbeat · attempts finished in the window · jobs running now</p>
+              <p class="subtle">Worker heartbeats · attempts finished in the window · deliveries in flight now</p>
             </div>
           </div>
           <div class="table-wrap" id="workers"></div>
         </section>
       </div>
+
+      <section class="card" aria-labelledby="scheduled-title">
+        <div class="card-head">
+          <div>
+            <h2 id="scheduled-title">Scheduled jobs</h2>
+            <p class="subtle">pgbaton scheduler · each run happens once across all workers · Run now queues it for the next check</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="scheduled"></div>
+      </section>
     </main>
     <div class="tooltip" id="tooltip" role="status" hidden></div>
   </div>

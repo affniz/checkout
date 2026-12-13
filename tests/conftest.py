@@ -1,4 +1,5 @@
-"""Test fixtures: a real PostgreSQL database, PgRelay's real worker, and the fake services in-process.
+"""Test fixtures: a real PostgreSQL database, pgbaton's real dispatcher, and the fake
+services in-process.
 
 Set TEST_DATABASE_URL to a database the tests may wipe (default: checkout_test on localhost).
 """
@@ -11,37 +12,37 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
+import psycopg
 import pytest
-from sqlalchemy import text
 
 from checkout.api import create_app
 from checkout.config import Settings
-from checkout.db import Runtime, create_schema
+from checkout.db import Runtime, install_schema
 from checkout.fake_services import FakeState, create_fake_services
 from checkout.seed import seed_products
-from checkout.worker import create_worker
+from checkout.worker import Worker
 
-TEST_DATABASE_URL = os.environ.get(
-    "TEST_DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:5432/checkout_test"
-)
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/checkout_test")
 SERVICES_URL = "http://fake-services.test"
-TABLES = ("order_items, stock_reservations, orders, products, "
-          "pgrelay_attempt, pgrelay_job, pgrelay_worker, pgrelay_queue")
+TABLES = ("order_items, stock_reservations, orders, products, delivery_attempts, workers, "
+          "pgbaton.outbox, pgbaton.idempotency_keys, pgbaton.job_runs, pgbaton.job_schedules")
 
 
 def make_settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = dict(
         database_url=TEST_DATABASE_URL,
+        db_pool_size=10,
         admin_token=None,
         services_url=SERVICES_URL,
-        http_timeout_seconds=2,
-        job_max_attempts=5,
-        worker_concurrency=4,
-        worker_poll_interval_seconds=0.05,
-        worker_lease_seconds=5,
-        retry_base_seconds=1,
-        retry_max_seconds=1,  # PgRelay's smallest backoff: every retry waits 1 s
+        http_timeout_seconds=1,
+        dispatcher_interval_seconds=0.05,
+        dispatcher_lease_seconds=5,
+        dispatcher_timeout_seconds=4,
+        retry_delays="0.2,0.2",  # 3 attempts, 0.2 s apart
+        retry_jitter=0,
+        scheduler_interval_seconds=60,  # tests run scheduled jobs directly
         reservation_wait_seconds=0.5,
+        heartbeat_seconds=0.2,
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)
@@ -49,16 +50,11 @@ def make_settings(**overrides: Any) -> Settings:
 
 @pytest.fixture(scope="session", autouse=True)
 def _schema() -> None:
-    settings = make_settings()
-    runtime = Runtime.create(settings)
+    async def install() -> None:
+        async with await psycopg.AsyncConnection.connect(TEST_DATABASE_URL) as conn:
+            await install_schema(conn)
 
-    async def migrate() -> None:
-        try:
-            await create_schema(settings, runtime.engine)
-        finally:
-            await runtime.close()
-
-    asyncio.run(migrate())
+    asyncio.run(install())
 
 
 @pytest.fixture
@@ -69,16 +65,17 @@ def settings() -> Settings:
 @pytest.fixture
 async def runtime(settings: Settings) -> AsyncIterator[Runtime]:
     rt = Runtime.create(settings)
-    async with rt.engine.begin() as conn:
-        await conn.execute(text(f"TRUNCATE {TABLES} RESTART IDENTITY CASCADE"))
-    await seed_products(rt.session_factory)
+    await rt.open()
+    async with rt.pool.connection() as conn:
+        await conn.execute(f"TRUNCATE {TABLES} RESTART IDENTITY CASCADE")
+    await seed_products(rt.pool)
     yield rt
     await rt.close()
 
 
 @pytest.fixture
 def fake_app():
-    return create_fake_services(hang_seconds=3)
+    return create_fake_services(hang_seconds=2)
 
 
 @pytest.fixture
@@ -99,20 +96,27 @@ async def api(runtime: Runtime) -> AsyncIterator[httpx.AsyncClient]:
         yield client
 
 
-async def active_jobs(runtime: Runtime) -> int:
-    async with runtime.session_factory() as session:
-        return await session.scalar(text("SELECT count(*) FROM pgrelay_job WHERE status IN ('pending', 'leased')"))
+async def query(runtime: Runtime, sql: str, params: Any = None) -> list[dict[str, Any]]:
+    async with runtime.pool.connection() as conn:
+        cur = await conn.execute(sql, params)
+        return await cur.fetchall() if cur.description else []
+
+
+async def scalar(runtime: Runtime, sql: str, params: Any = None) -> Any:
+    rows = await query(runtime, sql, params)
+    return next(iter(rows[0].values()))
 
 
 @asynccontextmanager
-async def running_worker(runtime: Runtime, http: httpx.AsyncClient, count: int = 1) -> AsyncIterator[list]:
-    workers = [create_worker(runtime, http) for _ in range(count)]
+async def running_workers(runtime: Runtime, http: httpx.AsyncClient, count: int = 1) -> AsyncIterator[list[Worker]]:
+    workers = [Worker(runtime, http, scheduler=False) for _ in range(count)]
     tasks = [asyncio.create_task(w.run()) for w in workers]
+    await asyncio.sleep(0)  # let them start: Dispatcher.run() clears a stop requested earlier
     try:
         yield workers
     finally:
         for w in workers:
-            w.request_stop()
+            w.stop()
         await asyncio.wait_for(asyncio.gather(*tasks), timeout=15)
 
 
@@ -124,19 +128,19 @@ async def wait_until(predicate: Callable[[], Awaitable[bool]], timeout: float = 
         await asyncio.sleep(0.05)
 
 
+async def outbox_idle(runtime: Runtime) -> bool:
+    return await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox WHERE status = 'pending'") == 0
+
+
 @pytest.fixture
 def run_until_idle(runtime: Runtime, services_http: httpx.AsyncClient):
-    """Run PgRelay workers until no job is pending or leased."""
+    """Run workers until no outbox message is pending."""
 
     async def run(timeout: float = 30.0, workers: int = 1) -> None:
-        async with running_worker(runtime, services_http, workers):
-            await wait_until(lambda: _idle(runtime), timeout)
+        async with running_workers(runtime, services_http, workers):
+            await wait_until(lambda: outbox_idle(runtime), timeout)
 
     return run
-
-
-async def _idle(runtime: Runtime) -> bool:
-    return await active_jobs(runtime) == 0
 
 
 def order_body(*items: tuple[str, int], email: str = "buyer@example.com") -> dict[str, Any]:

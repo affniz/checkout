@@ -1,27 +1,28 @@
 # checkout
 
-An order and checkout backend built on [PgRelay](https://pypi.org/project/pgrelay/), a
-PostgreSQL transactional outbox and job queue.
+An order and checkout backend built on [pgbaton](https://github.com/affniz/pgbaton): a
+transactional outbox, idempotency keys and scheduled jobs on PostgreSQL.
 
-Placing an order writes the order **and** its four jobs in one PostgreSQL
-transaction:
+Placing an order writes the order **and** four outbox messages in one PostgreSQL
+transaction. Each message goes to its own destination:
 
-| Job | What it does |
+| Destination | What its handler does |
 | --- | --- |
 | `reserve_stock` | Reserves every line of the order, all or nothing |
 | `send_confirmation_email` | Sends the confirmation email |
 | `notify_warehouse` | Creates the shipment at the warehouse |
 | `sync_billing` | Creates the invoice in the (fake) billing API |
 
-Either the order and all four jobs are committed, or none of them are. PgRelay
-workers then run the jobs, with retries, backoff, leases and dead-lettering. A
-dashboard at `/dashboard` shows all of it live.
+Either the order and all four messages are committed, or none of them are. pgbaton
+dispatchers then deliver the messages, with retries. The `Idempotency-Key` header on
+`POST /orders` is pgbaton's too, and so are the scheduled jobs that prune old data and
+alert when orders need attention. A dashboard at `/dashboard` shows all of it live.
 
-Stack: Python 3.12+, FastAPI, SQLAlchemy 2 (async, asyncpg), PgRelay 0.1.2 and PostgreSQL.
+Stack: Python 3.11+, FastAPI, psycopg 3, pgbaton 0.1.1 and PostgreSQL 13+.
 
 ## Run it
 
-You need Python 3.12 or 3.13 and PostgreSQL. Docker is the quickest way to get PostgreSQL:
+You need Python 3.11 or later and PostgreSQL. Docker is the quickest way to get PostgreSQL:
 
 ```bash
 docker compose up -d
@@ -38,8 +39,8 @@ pip install -e '.[dev]'
 ```
 
 Run the whole stack in one process. This starts the fake email, warehouse and
-billing services, the API and a PgRelay worker, after running migrations and
-seeding four products:
+billing services, the API and a worker, after installing pgbaton's tables and this
+app's, and seeding four products:
 
 ```bash
 checkout dev
@@ -51,10 +52,11 @@ Open http://127.0.0.1:3000/dashboard. In a second terminal, generate traffic:
 checkout simulate --rate 3 --duration 300
 ```
 
-To see retries and dead jobs, let the fake services fail some calls:
+To see retries and dead jobs, let the fake services fail some calls and shorten
+the retry schedule:
 
 ```bash
-FAKE_FAILURE_RATE=0.15 JOB_MAX_ATTEMPTS=3 checkout dev
+FAKE_FAILURE_RATE=0.15 RETRY_DELAYS=1,3,10 checkout dev
 ```
 
 In production you run the pieces separately: `checkout migrate` once, then any
@@ -64,10 +66,10 @@ starting more.
 
 | Command | |
 | --- | --- |
-| `checkout migrate` | PgRelay's migrations, then this app's tables |
+| `checkout migrate` | pgbaton's tables (`pgbaton.ainstall`), then this app's. Safe to run again |
 | `checkout seed` | Sample products (idempotent) |
 | `checkout api` | HTTP API and dashboard on `$PORT` |
-| `checkout worker` | PgRelay worker for the `orders` queue; SIGTERM finishes in-flight jobs, then exits |
+| `checkout worker` | pgbaton dispatchers and scheduler; SIGTERM finishes in-flight work, then exits |
 | `checkout fake-services` | Fake email, warehouse and billing APIs on `$FAKE_SERVICES_PORT` |
 | `checkout dev` | All of the above in one process |
 | `checkout simulate` | Checkout traffic against a running API |
@@ -79,36 +81,40 @@ pytest
 ```
 
 The suite runs against a real PostgreSQL database (`TEST_DATABASE_URL`, default
-`postgresql+asyncpg://postgres:postgres@localhost:5432/checkout_test`). The
-tests wipe that database. They run PgRelay's real worker, with the fake
-services mounted in-process.
+`postgresql://postgres:postgres@localhost:5432/checkout_test`). The tests wipe that
+database. They run pgbaton's real dispatcher and scheduler, with the fake services
+mounted in-process.
 
 Covered:
-- A failing job insert rolls back the whole order.
-- Idempotency keys, including concurrent requests that share one key.
+- A failing outbox insert rolls back the whole order, including the idempotency key's claim.
+- Idempotency keys: a repeat replays the first response byte for byte, concurrent
+  repeats create one order, a reused key with a different body is refused, and a
+  failed request isn't remembered.
 - Validation.
 - Overselling, both from orders that aren't reserved yet and from concurrent checkouts of the last unit.
 - Retries that leave exactly one invoice.
-- Permanent failures.
-- Dead-lettering and replay.
+- Permanent failures, running out of attempts, and operator retries.
 - Stock running out between checkout and reservation.
-- Two workers that never run a job twice.
+- Two workers that never deliver a message twice.
+- An attempt left unfinished by a worker that died.
+- Scheduled jobs, their alerts, and pruning.
 - The API, admin auth and the dashboard.
 
 ## Operations dashboard
 
 `/dashboard` refreshes every 2 seconds. It shows:
 - Orders and revenue.
-- The job backlog and how long the oldest job has waited.
-- Attempt outcomes over time (succeeded, will retry, dead).
-- Per-job-type status, failure rate and p50/p95 run time.
-- Dead jobs, each with a **Retry** button (a PgRelay replay).
+- The outbox backlog and how long the oldest due message has waited.
+- Delivery attempts over time (succeeded, will retry, dead).
+- Per-destination status, failure rate and p50/p95 run time.
+- Dead jobs (failed messages), each with a **Retry** button.
 - Recent failures, latest orders and stock levels.
-- Workers, from PgRelay's heartbeats.
+- Workers, from their heartbeats.
+- Scheduled jobs from pgbaton's `jobs.ahealth()`, each with a **Run now** button.
 
-Everything is read from PgRelay's own tables (`pgrelay_job`, `pgrelay_attempt`,
-`pgrelay_worker`) plus the order tables. The data behind it is also available
-as JSON at `/admin/stats?window=15m|1h|24h`.
+The data comes from pgbaton's tables (`pgbaton.outbox`, `pgbaton.job_runs`,
+`pgbaton.job_schedules`) plus this app's. It's also available as JSON at
+`/admin/stats?window=15m|1h|24h`.
 
 Set `ADMIN_TOKEN` to protect `/admin/*`. The dashboard then asks for the token.
 
@@ -116,102 +122,122 @@ Set `ADMIN_TOKEN` to protect `/admin/*`. The dashboard then asks for the token.
 
 | | |
 | --- | --- |
-| `POST /orders` | `{"customerEmail": "...", "items": [{"sku": "MUG-001", "quantity": 2}]}` with an optional `Idempotency-Key` header (8–200 chars). Returns `201` with the order. Repeating the key with the same body returns `200` and the same order; repeating it with a different body returns `422`. A product that can't cover the order returns `409 insufficient_stock`. |
-| `GET /orders/{id}` | The order, its stock status, the IDs from the external services, and each job's PgRelay status. `status` is `processing`, `completed` or `needs_attention`. |
+| `POST /orders` | `{"customerEmail": "...", "items": [{"sku": "MUG-001", "quantity": 2}]}` with an optional `Idempotency-Key` header (1–255 chars). Returns `201` with the order. Repeating the key with the same body returns `200` and the first response, unchanged; `GET /orders/{id}` has the current state. Repeating it with a different body returns `422`. A product that can't cover the order returns `409 insufficient_stock`, and that isn't remembered: the same key works once there's stock. |
+| `GET /orders/{id}` | The order, its stock status, the IDs from the external services, and each message's pgbaton status (`pending`, `delivered` or `failed`). `status` is `processing`, `completed` or `needs_attention`. |
 | `GET /products` | Products with on-hand, reserved and available counts |
 | `GET /health` | Database reachable |
-| `GET /admin/jobs?status=dead` | Jobs in the `orders` queue |
-| `POST /admin/jobs/{id}/retry` | Replay a dead job. Replaying twice returns the same new job. |
+| `GET /admin/jobs?status=dead` | Outbox messages (`dead`, `done`, `pending`) |
+| `POST /admin/jobs/{id}/retry` | Give a failed message a fresh round of attempts. Returns the ids retried. |
+| `POST /admin/scheduled/{name}/run` | Run a scheduled job on the scheduler's next check |
 | `POST /admin/products/{sku}/restock` | `{"quantity": 10}` |
 
 Errors look like `{"error": {"code": "...", "message": "...", "details": ...}}`.
 
 ## How it works
 
-**Checkout (one transaction).** `place_order` locks the ordered products
-(`SELECT … FOR UPDATE`, in id order so concurrent checkouts can't deadlock). It
-then checks availability. Available means on hand, minus reserved, minus
-quantities in orders whose reservation hasn't run yet, so two checkouts can't
-both take the last unit. It then inserts the order and its items, and calls
-PgRelay's `enqueue_handler(session=…)` four times **on the same session**.
-PgRelay doesn't commit; the transaction commits once, at the end.
+**Checkout (one transaction).** `POST /orders` runs inside pgbaton's `aidempotent()`.
+It claims the key with an `INSERT … ON CONFLICT DO NOTHING` in the same transaction
+as the order. A concurrent repeat waits on that row until the first request commits,
+then gets its stored response. Inside, `place_order`:
+1. Locks the ordered products (`SELECT … FOR UPDATE`, in id order so concurrent
+   checkouts can't deadlock).
+2. Checks availability: on hand, minus reserved, minus quantities in orders whose
+   reservation hasn't run yet. So two checkouts can't both take the last unit.
+3. Inserts the order and its items.
+4. Calls `aemit_many()` with four envelopes, one per destination, keyed by the order
+   id. pgbaton inserts them in the caller's transaction and never commits on its own.
 
-Each job carries:
-- `idempotency_key = "<order>:<job>"`, so a job can never be enqueued twice for an order.
-- `dedupe_key = <order id>`, which is how an order finds its jobs.
-- A priority: `reserve_stock` runs ahead of the others.
+If anything raises, the order, its messages and the key's claim all roll back.
 
-**Workers.** `checkout worker` is PgRelay's `WorkerRunner` with this app's four
-handlers registered. PgRelay claims jobs with `FOR UPDATE SKIP LOCKED`, holds a
-lease and renews it with heartbeats, records every attempt in `pgrelay_attempt`,
-and decides each job's outcome:
+**Delivery.** `checkout worker` runs several pgbaton `Dispatcher`s (8 by default),
+each with the four handlers. A dispatcher claims a batch of due messages with
+`FOR UPDATE SKIP LOCKED` and a lease, calls the handlers with no transaction open,
+then records every outcome:
 
-| Handler raises | PgRelay does |
+| Handler | pgbaton does |
 | --- | --- |
-| nothing | `succeeded` |
-| `RetryableJobError`: timeouts, network errors, 5xx/408/429, serialization failures or deadlocks | Retries after exponential backoff with jitter, up to `JOB_MAX_ATTEMPTS`, then `dead_letter` |
-| `PermanentJobError` or any other exception, e.g. a 4xx from a service | `dead_letter` at once |
+| returns | `delivered` |
+| raises `PermanentFailure`, e.g. a 4xx from a service, or no stock | `failed` at once |
+| raises anything else: timeouts, network errors, 5xx/408/429, still waiting for stock | Retries after the next delay (5 s, 30 s, 2 min … ±20% by default), then `failed` after the last attempt |
 
-A worker that dies loses its lease, and the job goes back to the queue.
+A dispatcher that dies loses its lease, and another one retries the message.
 
-**Ordering without job dependencies.** PgRelay has no "run B after A", so the
-email, warehouse and billing handlers wait for the order's stock reservation.
-They poll for up to `RESERVATION_WAIT_SECONDS`, which covers `reserve_stock`
-running alongside them. After that they hand the attempt back as retryable. If
-the reservation **failed**, they fail permanently, because stock was missing,
-and no confirmation, shipment or invoice goes out for it. Restock and retry
-the dead jobs from the dashboard, and the order completes.
+A dispatcher records its batch, and claims the next, only once every send in the
+batch has finished, so one slow send holds up its whole batch. Several small-batch
+dispatchers per worker keep deliveries flowing. In a test with 15% of service calls
+failing, one dispatcher with batches of 50 fell behind at 5 orders/s, with a median
+of 12 s from checkout to done. Eight dispatchers with batches of 10 kept up, with a
+median of 0.3 s.
 
-**At-least-once, made safe.** PgRelay records a job's outcome in a separate
-transaction after the handler returns. A crash in between means the handler runs
-again, so every handler is idempotent:
+**Ordering without dependencies.** pgbaton has no "deliver B after A", so the email,
+warehouse and billing handlers wait for the order's stock reservation. They poll for
+up to `RESERVATION_WAIT_SECONDS`, which covers `reserve_stock` running alongside them,
+and are retried after that. If the reservation **failed**, they fail permanently, so
+no confirmation, shipment or invoice goes out for stock you don't have. Retrying any
+of that order's messages retries the reservation too, and puts its quantities back
+into promised stock. So you restock, retry, and the order completes.
+
+**At-least-once, made safe.** pgbaton records the outcome after the handler returns.
+A crash in between means the message is delivered again, so every handler is idempotent:
 - The reservation checks the order's `stock_status` under a row lock.
-- External calls send a stable `Idempotency-Key` (`<order>:billing-invoice` and so on), which the services honour.
-- The fake billing API creates an invoice and then returns 500 or hangs. The retry gets the same invoice back, and the tests check there's exactly one.
+- External calls send a stable `Idempotency-Key` (`<order>:billing-invoice` and so on),
+  which the services honour.
+- The fake billing API creates an invoice and then returns 500 or hangs. The retry
+  gets the same invoice back, and the tests check there's exactly one.
 
-**Order status** is derived from the most recent PgRelay job of each type for
-the order, so a replay supersedes the dead job it replaced:
-- Any job dead or cancelled → `needs_attention`.
-- All four succeeded → `completed`.
+**Attempt history.** pgbaton keeps only the latest attempt count and error on a
+message, so each handler is wrapped to log every attempt in `delivery_attempts`. That
+log feeds the dashboard's chart, failure rates and run times. An attempt left
+unfinished by a worker that died is closed when its message is claimed again.
+
+**Order status** is read from the order itself, so pruning delivered messages doesn't
+lose it:
+- Stock reserved and the email, shipment and invoice all recorded → `completed`.
+- Otherwise, any failed message → `needs_attention`.
 - Otherwise → `processing`.
+
+**Scheduled jobs** run on pgbaton's `Scheduler` in every worker. Each run happens once
+across all workers and is recorded in `pgbaton.job_runs`.
+
+| Job | Every | |
+| --- | --- | --- |
+| `pgbaton_maintenance` | hour | Prunes delivered messages after 7 days, idempotency keys after 1 day, run records after 30 days |
+| `prune_delivery_history` | hour | Attempt records after 7 days, workers not seen for a day |
+| `orders_needing_attention` | 5 minutes | A warning while any order has a failed message. pgbaton alerts on the first warning after a success; the alert is logged, and `scheduled.log_alert` is where email or chat would go |
 
 ## Configuration (env)
 
 | Variable | Default | |
 | --- | --- | --- |
-| `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5432/checkout` | Must be `postgresql+asyncpg://`. It is also used for PgRelay. |
+| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/checkout` | Any libpq connection string |
+| `DB_POOL_SIZE` | `30` | Connections per process |
 | `PORT` | `3000` | API |
 | `ADMIN_TOKEN` | unset | Protects `/admin/*` |
 | `SERVICES_URL` | `http://127.0.0.1:4010` | Base URL of the email, warehouse and billing APIs |
 | `HTTP_TIMEOUT_SECONDS` | `5` | Per external call |
-| `QUEUE_NAME` | `orders` | PgRelay queue |
-| `JOB_MAX_ATTEMPTS` | `8` | Before dead-lettering |
-| `JOB_TIMEOUT_SECONDS` | `30` | PgRelay handler timeout |
-| `WORKER_CONCURRENCY` | `8` | Jobs in flight per worker process |
-| `WORKER_POLL_INTERVAL_SECONDS` | `0.25` | |
-| `WORKER_LEASE_SECONDS` | `30` | |
-| `RETRY_BASE_SECONDS` / `RETRY_MAX_SECONDS` | `1` / `300` | Backoff |
-| `RESERVATION_WAIT_SECONDS` | `3` | How long dependent jobs wait in-process for the reservation |
+| `DISPATCHERS` | `8` | pgbaton dispatchers per worker |
+| `DISPATCHER_BATCH_SIZE` | `10` | Messages per claim |
+| `DISPATCHER_INTERVAL_SECONDS` | `0.25` | Poll interval when nothing is due |
+| `DISPATCHER_LEASE_SECONDS` / `DISPATCHER_TIMEOUT_SECONDS` | `60` / `30` | The timeout must be shorter than the lease |
+| `RETRY_DELAYS` | pgbaton's default | Seconds after each failed attempt, e.g. `1,3,10` (4 attempts) |
+| `RETRY_JITTER` | `0.2` | ± fraction of each delay |
+| `SCHEDULER_INTERVAL_SECONDS` | `15` | How often the scheduler checks for due jobs |
+| `RESERVATION_WAIT_SECONDS` | `3` | How long dependent deliveries wait in-process for the reservation |
 | `FAKE_FAILURE_RATE` / `FAKE_LATENCY_MS` | `0` / `0` | Fake services only |
 
 Settings can also go in a `.env` file.
 
 ## Known limits and trade-offs
 
-- **The dependent jobs poll for the reservation.** In the normal case this is
-  fast, but a long backlog of `reserve_stock` jobs means retries for the other
-  three. A dependency-aware queue, or enqueuing the three from inside
-  `reserve_stock`, would avoid it. Enqueuing from `reserve_stock` would also mean
-  checkout no longer writes all four jobs atomically, which is the point of this
-  design, so it isn't done.
-- **Local writes are idempotent, not exactly-once.** A handler's database work
-  and PgRelay's "succeeded" are separate commits.
-- **Replaying a dead `reserve_stock` job.** An order whose reservation failed
-  no longer counts as promised stock at checkout. If it's replayed, it competes
-  for stock with newer orders. The reservation itself can never oversell.
-- **`DATABASE_URL` can't contain percent-encoded characters.** PgRelay
-  0.1.2's migrations pass the URL through a config parser that treats `%`
-  specially. Use `host:port`, not a socket path, and a password that doesn't
-  need encoding. `checkout migrate` fails with a clear message otherwise.
-- **The external services are fakes.** `services.py` is the only place to
-  change for real ones, as long as they accept an idempotency key.
+- **The dependent deliveries poll for the reservation.** In the normal case the
+  reservation runs alongside them and the wait is short. If `reserve_stock` is
+  delayed, the others use up attempts waiting.
+- **Local writes are idempotent, not exactly-once.** A handler's database work and
+  pgbaton's "delivered" are separate commits.
+- **The outbox can lag the order.** A message shows `pending` until its whole batch
+  is recorded, even if its side effect is done. The order's status and the dashboard's
+  job dots follow the order, which is updated first.
+- **This app adds two indexes to `pgbaton.outbox`** (by `key`, and failed by `key`),
+  because orders look their messages up by key.
+- **The external services are fakes.** `services.py` is the only place to change for
+  real ones, as long as they accept an idempotency key.

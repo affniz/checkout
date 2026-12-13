@@ -19,13 +19,20 @@ const JOB_STATES = {
   running: { label: 'Running', color: 'var(--running)', icon: 'clock' },
   pending: { label: 'Pending', color: 'var(--pending)', icon: 'hollow' },
   dead: { label: 'Dead', color: 'var(--critical)', icon: 'alert' },
-  cancelled: { label: 'Cancelled', color: 'var(--cancelled)', icon: 'dash' },
 };
 // Attempt outcomes are status: they mean good / needs watching / bad.
 const OUTCOMES = {
   succeeded: { label: 'Succeeded', color: 'var(--good)', icon: 'check' },
   retry: { label: 'Failed, will retry', short: 'Retrying', color: 'var(--warning)', icon: 'retry', darkGlyph: true },
   dead: { label: 'Failed, dead', short: 'Dead', color: 'var(--critical)', icon: 'alert' },
+};
+// pgbaton's scheduled-job run statuses.
+const RUN_STATUSES = {
+  succeeded: { label: 'Succeeded', color: 'var(--good)', icon: 'check' },
+  skipped: { label: 'Skipped', color: 'var(--pending)', icon: 'hollow' },
+  running: { label: 'Running', color: 'var(--running)', icon: 'clock' },
+  warning: { label: 'Warning', color: 'var(--warning)', icon: 'alert', darkGlyph: true },
+  failed: { label: 'Failed', color: 'var(--critical)', icon: 'alert' },
 };
 const ORDER_STATUSES = {
   processing: { label: 'In progress', color: 'var(--running)', icon: 'clock' },
@@ -117,6 +124,14 @@ function fmtAgo(iso, now) {
   if (s < 86_400) return `${Math.floor(s / 3600)} h ago`;
   return `${Math.floor(s / 86_400)} d ago`;
 }
+function fmtIn(iso, now) {
+  const s = Math.round((Date.parse(iso) - now) / 1000);
+  if (s <= 5) return 'due now';
+  if (s < 60) return `in ${s} s`;
+  if (s < 3600) return `in ${Math.round(s / 60)} min`;
+  if (s < 86_400) return `in ${Math.round(s / 3600)} h`;
+  return `in ${Math.round(s / 86_400)} d`;
+}
 const fmtClock = (d, withSeconds) =>
   new Date(d).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...(withSeconds && { second: '2-digit' }) });
 
@@ -155,7 +170,7 @@ function renderKpis(d) {
     el('div', { class: 'value' }, fmtInt(dead)),
     dead === 0
       ? statusLabel({ ...JOB_STATES.done }, 'Nothing needs attention')
-      : statusLabel(ORDER_STATUSES.needs_attention, `${fmtInt(d.orders.needsAttentionAllTime)} order${d.orders.needsAttentionAllTime === 1 ? '' : 's'} need attention`),
+      : statusLabel(ORDER_STATUSES.needs_attention, `${fmtInt(d.orders.needsAttentionAllTime)} ${d.orders.needsAttentionAllTime === 1 ? 'order needs' : 'orders need'} attention`),
   );
 
   const b = d.backlog;
@@ -498,6 +513,33 @@ function renderWorkers(d) {
   );
 }
 
+function renderScheduled(d) {
+  const now = Date.parse(d.generatedAt);
+  if (!d.scheduledJobs.length) return $('#scheduled').replaceChildren(emptyState('No scheduled jobs registered yet: start a worker'));
+  $('#scheduled').replaceChildren(
+    el('table', {},
+      el('thead', {}, el('tr', {}, el('th', {}, 'Job'), el('th', {}, 'Schedule'), el('th', {}, 'Last run'), el('th', {}, 'Result'), el('th', {}, 'Next run'), el('th', {}, el('span', { class: 'visually-hidden' }, 'Action')))),
+      el('tbody', {}, d.scheduledJobs.map((j) => {
+        const status = j.running ? 'running' : j.lastStatus;
+        const result = j.problems.length ? j.problems.join(' · ') : j.lastError ?? summarize(j.lastResult);
+        return el('tr', {},
+          el('td', { class: 'mono' }, j.name),
+          el('td', {}, j.schedule),
+          el('td', {}, status ? statusLabel(RUN_STATUSES[status] ?? { label: status, color: 'var(--cancelled)', icon: 'dash' }, `${RUN_STATUSES[status]?.label ?? status} · ${fmtAgo(j.lastRunAt, now)}`) : 'Never'),
+          el('td', { class: j.problems.length ? 'err problem' : 'err', title: result }, result),
+          el('td', {}, j.running ? '—' : fmtIn(j.nextRunAt, now)),
+          el('td', {}, el('button', { type: 'button', class: 'small', 'aria-label': `Run ${j.name} now`, onclick: (e) => runScheduled(j.name, e.currentTarget) }, 'Run now')),
+        );
+      })),
+    ),
+  );
+}
+
+function summarize(result) {
+  if (!result) return '';
+  return Object.entries(result).map(([k, v]) => `${k}: ${v}`).join(', ');
+}
+
 function render(d) {
   renderKpis(d);
   renderAttempts(d);
@@ -507,6 +549,7 @@ function render(d) {
   renderOrders(d);
   renderStock(d);
   renderWorkers(d);
+  renderScheduled(d);
 }
 
 // ---------- data ----------
@@ -560,6 +603,22 @@ async function retryJob(id, button) {
     return;
   }
   await refresh();
+}
+
+async function runScheduled(name, button) {
+  button.disabled = true;
+  button.textContent = 'Queued…';
+  try {
+    const res = await fetch(`/admin/scheduled/${encodeURIComponent(name)}/run`, { method: 'POST', headers: authHeaders() });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+    }
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = 'Run now';
+    setUpdated(`Run failed: ${err.message}`);
+  }
 }
 
 function showAuth(message) {

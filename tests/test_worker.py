@@ -1,195 +1,210 @@
-"""The PgRelay worker running the order jobs against the fake services."""
+"""pgbaton's dispatcher delivering the order messages to the fake services."""
 
 import pytest
-from sqlalchemy import select, text, update
+from pgbaton import PermanentFailure
 
-from pgrelay.errors import PermanentJobError, RetryableJobError
-
-from checkout.jobs import reserve_stock_for_order, wait_for_reservation
-from checkout.models import Product
+from checkout.handlers import WaitingForReservation, reserve_stock_for_order, wait_for_reservation
 from checkout.orders import get_order, place_order
-from conftest import order_body, running_worker, wait_until
+from conftest import order_body, outbox_idle, query, running_workers, scalar, wait_until
 
 
 async def read_order(runtime, order_id):
-    async with runtime.session_factory() as session:
-        return await get_order(session, order_id)
+    async with runtime.pool.connection() as conn:
+        return await get_order(conn, order_id)
 
 
-async def jobs_by_name(runtime, order_id):
-    order = await read_order(runtime, order_id)
-    return {j["type"]: j for j in order["jobs"]}
+async def jobs_by_type(runtime, order_id):
+    return {j["type"]: j for j in (await read_order(runtime, order_id))["jobs"]}
 
 
-async def product(runtime, sku):
-    async with runtime.session_factory() as session:
-        return await session.scalar(select(Product).where(Product.sku == sku))
+async def reserved(runtime, sku):
+    return await scalar(runtime, "SELECT stock_reserved FROM products WHERE sku = %s", (sku,))
 
 
 async def set_stock(runtime, sku, on_hand):
-    async with runtime.session_factory() as session, session.begin():
-        await session.execute(update(Product).where(Product.sku == sku).values(stock_on_hand=on_hand))
+    async with runtime.pool.connection() as conn:
+        await conn.execute("UPDATE products SET stock_on_hand = %s WHERE sku = %s", (on_hand, sku))
 
 
-async def replay(api, job_id):
-    res = await api.post(f"/admin/jobs/{job_id}/retry")
+async def attempt_outcomes(runtime, message_id):
+    rows = await query(runtime, "SELECT outcome FROM delivery_attempts WHERE message_id = %s ORDER BY id",
+                       (message_id,))
+    return [r["outcome"] for r in rows]
+
+
+async def retry(api, message_id):
+    res = await api.post(f"/admin/jobs/{message_id}/retry")
     assert res.status_code == 202, res.text
-    return res.json()
+    return res.json()["retried"]
 
 
 async def test_an_order_runs_to_completion(runtime, fake, run_until_idle):
-    order, _ = await place_order(runtime.session_factory, runtime.relay,
-                                 order_body(("MUG-001", 2), ("TEE-001", 1)))
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 2), ("TEE-001", 1)))
     await run_until_idle()
 
     done = await read_order(runtime, order["id"])
-    assert done["status"] == "completed"
+    assert done["status"] == "completed" and done["completedAt"]
     assert done["stock"]["status"] == "reserved"
-    assert {j["status"] for j in done["jobs"]} == {"succeeded"}
+    assert {j["status"] for j in done["jobs"]} == {"delivered"}
     assert {j["attempts"] for j in done["jobs"]} == {1}
     assert done["emailMessageId"] and done["warehouseShipmentId"] and done["billingInvoiceId"]
 
     assert len(fake.emails) == len(fake.shipments) == len(fake.invoices) == 1
     assert fake.emails[0]["to"] == "buyer@example.com"
     assert fake.invoices[0]["totalCents"] == 4900
-    assert (await product(runtime, "MUG-001")).stock_reserved == 2
-
-    async with runtime.session_factory() as session:
-        attempts = await session.scalar(text("SELECT count(*) FROM pgrelay_attempt WHERE status = 'succeeded'"))
-    assert attempts == 4
+    assert await reserved(runtime, "MUG-001") == 2
+    assert await scalar(runtime, "SELECT count(*) FROM delivery_attempts WHERE outcome = 'succeeded'") == 4
+    assert await scalar(runtime, "SELECT count(*) FROM workers") == 1
 
 
 async def test_transient_billing_failures_still_produce_one_invoice(runtime, fake, run_until_idle):
-    # The billing API creates the invoice and then fails (500), then hangs past
-    # our timeout: both attempts are retried with the same Idempotency-Key.
+    # The billing API creates the invoice and then fails (500), then hangs past our
+    # timeout. Both deliveries are retried with the same Idempotency-Key.
     fake.inject_fault("billing", "error_after")
     fake.inject_fault("billing", "timeout")
-    order, _ = await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 1)))
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
     await run_until_idle()
 
-    jobs = await jobs_by_name(runtime, order["id"])
-    assert jobs["sync_billing"]["status"] == "succeeded"
-    assert jobs["sync_billing"]["attempts"] == 3
+    billing = (await jobs_by_type(runtime, order["id"]))["sync_billing"]
+    assert (billing["status"], billing["attempts"]) == ("delivered", 3)
+    assert await attempt_outcomes(runtime, billing["id"]) == ["retry", "retry", "succeeded"]
     assert len(fake.invoices) == 1
     assert (await read_order(runtime, order["id"]))["billingInvoiceId"] == fake.invoices[0]["invoiceId"]
 
 
-async def test_a_rejected_request_is_dead_lettered_at_once(runtime, fake, run_until_idle):
+async def test_a_rejected_request_fails_at_once(runtime, fake, run_until_idle):
     fake.inject_fault("email", "reject")  # 400: retrying can't help
-    order, _ = await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 1)))
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
     await run_until_idle()
 
-    jobs = await jobs_by_name(runtime, order["id"])
-    assert jobs["send_confirmation_email"]["status"] == "dead_letter"
-    assert jobs["send_confirmation_email"]["attempts"] == 1
-    assert "PermanentJobError" in jobs["send_confirmation_email"]["lastError"]
-    assert jobs["notify_warehouse"]["status"] == jobs["sync_billing"]["status"] == "succeeded"
+    jobs = await jobs_by_type(runtime, order["id"])
+    email = jobs["send_confirmation_email"]
+    assert (email["status"], email["attempts"]) == ("failed", 1)
+    assert "PermanentFailure" in email["lastError"]
+    assert await attempt_outcomes(runtime, email["id"]) == ["dead"]
+    assert jobs["notify_warehouse"]["status"] == jobs["sync_billing"]["status"] == "delivered"
     assert (await read_order(runtime, order["id"]))["status"] == "needs_attention"
 
 
-async def test_exhausted_retries_dead_letter_and_a_replay_completes(runtime, fake, api, run_until_idle):
-    fake.inject_fault("warehouse", "error_before", count=2)
-    order, _ = await place_order(runtime.session_factory, runtime.relay, order_body(("TEE-001", 1)),
-                                 max_attempts=2)
+async def test_out_of_attempts_then_retried_by_an_operator(runtime, fake, api, run_until_idle):
+    fake.inject_fault("warehouse", "error_before", count=3)
+    order, _ = await place_order(runtime.pool, order_body(("TEE-001", 1)))
     await run_until_idle()
 
-    dead = (await jobs_by_name(runtime, order["id"]))["notify_warehouse"]
-    assert (dead["status"], dead["attempts"]) == ("dead_letter", 2)
+    failed = (await jobs_by_type(runtime, order["id"]))["notify_warehouse"]
+    assert (failed["status"], failed["attempts"]) == ("failed", 3)
+    assert await attempt_outcomes(runtime, failed["id"]) == ["retry", "retry", "dead"]
     assert fake.shipments == []
-
     listed = (await api.get("/admin/jobs", params={"status": "dead"})).json()["jobs"]
-    assert [j["id"] for j in listed] == [dead["id"]]
+    assert [j["id"] for j in listed] == [failed["id"]]
 
-    replayed = await replay(api, dead["id"])
-    assert replayed["replayOf"] == dead["id"]
-    # A double click replays once: PgRelay keys the replay on the source job.
-    assert (await replay(api, dead["id"]))["id"] == replayed["id"]
+    assert await retry(api, failed["id"]) == [failed["id"]]  # the same message, a fresh round
+    second = await api.post(f"/admin/jobs/{failed['id']}/retry")
+    assert second.status_code == 409 and second.json()["error"]["code"] == "not_failed"
     await run_until_idle()
 
-    done = await read_order(runtime, order["id"])
-    assert done["status"] == "completed"
+    assert (await read_order(runtime, order["id"]))["status"] == "completed"
     assert len(fake.shipments) == 1
-    assert (await jobs_by_name(runtime, order["id"]))["notify_warehouse"]["id"] != dead["id"]
 
 
 async def test_stock_gone_at_reservation_time_stops_the_order(runtime, fake, api, run_until_idle):
-    order, _ = await place_order(runtime.session_factory, runtime.relay, order_body(("LAMP-001", 1)))
+    order, _ = await place_order(runtime.pool, order_body(("LAMP-001", 1)))
     await set_stock(runtime, "LAMP-001", 0)  # e.g. a stock count correction before the worker ran
     await run_until_idle()
 
     failed = await read_order(runtime, order["id"])
     assert failed["status"] == "needs_attention"
-    assert failed["stock"]["status"] == "failed"
-    assert "LAMP-001" in failed["stock"]["error"]
-    assert {j["status"] for j in failed["jobs"]} == {"dead_letter"}
+    assert failed["stock"]["status"] == "failed" and "LAMP-001" in failed["stock"]["error"]
+    assert {j["status"] for j in failed["jobs"]} == {"failed"}
+    assert {j["attempts"] for j in failed["jobs"]} == {1}  # no pointless retries
     # Nothing was confirmed, shipped or billed for stock we don't have.
     assert fake.emails == fake.shipments == fake.invoices == []
 
     res = await api.post("/admin/products/LAMP-001/restock", json={"quantity": 1})
     assert res.json() == {"sku": "LAMP-001", "stockOnHand": 1, "stockReserved": 0}
-    for job in failed["jobs"]:
-        await replay(api, job["id"])
+    jobs = {j["type"]: j["id"] for j in failed["jobs"]}
+    # Retrying the email retries the reservation it depends on, too.
+    assert sorted(await retry(api, jobs["send_confirmation_email"])) == sorted(
+        [jobs["send_confirmation_email"], jobs["reserve_stock"]])
+    assert (await read_order(runtime, order["id"]))["stock"]["status"] == "pending"
+    await retry(api, jobs["notify_warehouse"])
+    await retry(api, jobs["sync_billing"])
     await run_until_idle()
 
     done = await read_order(runtime, order["id"])
-    assert done["status"] == "completed"
-    assert done["stock"]["status"] == "reserved"
+    assert done["status"] == "completed" and done["stock"]["status"] == "reserved"
     assert len(fake.emails) == len(fake.shipments) == len(fake.invoices) == 1
 
 
+async def test_retry_rules(api, runtime):
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
+    pending = order["jobs"][0]["id"]
+    res = await api.post(f"/admin/jobs/{pending}/retry")
+    assert res.status_code == 409 and res.json()["error"]["code"] == "not_failed"
+    assert (await api.post("/admin/jobs/999999/retry")).status_code == 404
+    assert (await api.post("/admin/jobs/not-a-number/retry")).status_code == 404
+
+
 async def test_reservation_is_all_or_nothing(runtime):
-    order, _ = await place_order(runtime.session_factory, runtime.relay,
-                                 order_body(("MUG-001", 2), ("POSTER-001", 5)))
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 2), ("POSTER-001", 5)))
     await set_stock(runtime, "POSTER-001", 4)
-    with pytest.raises(PermanentJobError, match="POSTER-001"):
-        await reserve_stock_for_order(runtime.session_factory, order["id"])
-    assert (await product(runtime, "MUG-001")).stock_reserved == 0
-    async with runtime.session_factory() as session:
-        assert await session.scalar(text("SELECT count(*) FROM stock_reservations")) == 0
+    with pytest.raises(PermanentFailure, match="POSTER-001"):
+        await reserve_stock_for_order(runtime.pool, order["id"])
+    assert await reserved(runtime, "MUG-001") == 0
+    assert await scalar(runtime, "SELECT count(*) FROM stock_reservations") == 0
 
 
 async def test_reservation_is_idempotent(runtime):
-    order, _ = await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 3)))
-    await reserve_stock_for_order(runtime.session_factory, order["id"])
-    await reserve_stock_for_order(runtime.session_factory, order["id"])  # a redelivered job
-    assert (await product(runtime, "MUG-001")).stock_reserved == 3
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 3)))
+    await reserve_stock_for_order(runtime.pool, order["id"])
+    await reserve_stock_for_order(runtime.pool, order["id"])  # a redelivered message
+    assert await reserved(runtime, "MUG-001") == 3
 
 
-async def test_dependent_jobs_wait_for_the_reservation(runtime):
-    order, _ = await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 1)))
-    # reserve_stock is still pending: wait, then hand the attempt back for a retry.
-    with pytest.raises(RetryableJobError):
-        await wait_for_reservation(runtime.session_factory, order["id"], 0.2)
+async def test_dependent_deliveries_wait_for_the_reservation(runtime):
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
+    with pytest.raises(WaitingForReservation):  # not reserved yet: retried later
+        await wait_for_reservation(runtime.pool, order["id"], 0.2)
 
-    await reserve_stock_for_order(runtime.session_factory, order["id"])
-    found, items = await wait_for_reservation(runtime.session_factory, order["id"], 0.2)
-    assert found.public_id == order["id"] and [i.sku for i in items] == ["MUG-001"]
+    await reserve_stock_for_order(runtime.pool, order["id"])
+    found, items = await wait_for_reservation(runtime.pool, order["id"], 0.2)
+    assert found["public_id"] == order["id"] and [i["sku"] for i in items] == ["MUG-001"]
+
+    other, _ = await place_order(runtime.pool, order_body(("POSTER-001", 5)))
+    await set_stock(runtime, "POSTER-001", 0)
+    with pytest.raises(PermanentFailure):
+        await reserve_stock_for_order(runtime.pool, other["id"])
+    with pytest.raises(PermanentFailure, match="stock was not reserved"):
+        await wait_for_reservation(runtime.pool, other["id"], 0.2)
 
 
-async def test_two_workers_never_run_a_job_twice(runtime, fake, services_http):
-    orders = [
-        (await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 1), email=f"b{i}@example.com")))[0]
-        for i in range(12)
-    ]
+async def test_an_attempt_left_by_a_dead_worker_is_closed(runtime, run_until_idle):
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
+    message = order["jobs"][0]["id"]
+    async with runtime.pool.connection() as conn:  # as if a worker died mid-delivery
+        await conn.execute("INSERT INTO delivery_attempts (message_id, destination, order_id, attempt, worker_id)"
+                           " VALUES (%s, 'reserve_stock', %s, 1, 'gone')", (message, order["id"]))
+    await run_until_idle()
+    rows = await query(runtime, "SELECT worker_id, outcome, error FROM delivery_attempts WHERE message_id = %s"
+                       " ORDER BY id", (message,))
+    assert rows[0]["worker_id"] == "gone" and rows[0]["outcome"] == "retry" and "lease expired" in rows[0]["error"]
+    assert rows[1]["outcome"] == "succeeded"
 
-    async def idle():
-        async with runtime.session_factory() as session:
-            return await session.scalar(text(
-                "SELECT count(*) FROM pgrelay_job WHERE status IN ('pending', 'leased')")) == 0
 
-    async with running_worker(runtime, services_http, count=2) as workers:
-        await wait_until(idle, timeout=40)
-        worker_ids = {w.worker_id for w in workers}
+async def test_two_workers_never_deliver_a_message_twice(runtime, fake, services_http):
+    orders = [(await place_order(runtime.pool, order_body(("MUG-001", 1), email=f"b{i}@example.com")))[0]
+              for i in range(12)]
+    async with running_workers(runtime, services_http, count=2) as workers:
+        await wait_until(lambda: outbox_idle(runtime), timeout=40)
+        worker_ids = {w.id for w in workers}
 
-    async with runtime.session_factory() as session:
-        per_job = (await session.execute(text(
-            "SELECT job_id, count(*) AS n FROM pgrelay_attempt GROUP BY job_id"))).all()
-        used = set((await session.scalars(text("SELECT DISTINCT worker_id FROM pgrelay_attempt"))).all())
-    assert len(per_job) == 12 * 4
-    assert {n for _, n in per_job} == {1}
+    per_message = await query(runtime, "SELECT message_id, count(*) AS n FROM delivery_attempts GROUP BY message_id")
+    assert len(per_message) == 12 * 4
+    assert {r["n"] for r in per_message} == {1}
+    used = {r["worker_id"] for r in await query(runtime, "SELECT DISTINCT worker_id FROM delivery_attempts")}
     assert used <= worker_ids
-    assert len(fake.emails) == 12
     assert {e["to"] for e in fake.emails} == {f"b{i}@example.com" for i in range(12)}
+    assert len(fake.emails) == 12
     for o in orders:
         assert (await read_order(runtime, o["id"]))["status"] == "completed"
-    assert (await product(runtime, "MUG-001")).stock_reserved == 12
+    assert await reserved(runtime, "MUG-001") == 12

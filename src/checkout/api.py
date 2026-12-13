@@ -2,12 +2,13 @@
 
   GET  /health
   GET  /products
-  POST /orders                          Idempotency-Key header supported
+  POST /orders                          Idempotency-Key header supported (pgbaton)
   GET  /orders/{id}
   GET  /dashboard                       operations dashboard (reads /admin/stats)
   GET  /admin/stats?window=15m|1h|24h
-  GET  /admin/jobs?status=dead
-  POST /admin/jobs/{job_id}/retry       replays a dead-lettered PgRelay job
+  GET  /admin/jobs?status=dead          outbox messages
+  POST /admin/jobs/{id}/retry           a fresh round of attempts for a failed message
+  POST /admin/scheduled/{name}/run      run a scheduled job on the next check
   POST /admin/products/{sku}/restock    {"quantity": 10}
 
 When ADMIN_TOKEN is set, /admin/* requires `Authorization: Bearer <token>`.
@@ -20,20 +21,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from importlib.resources import files
 from typing import Any
-from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import select, text, update
-
-from pgrelay.errors import JobNotFoundError, JobStateConflictError
-from pgrelay.repositories.attempts import AttemptRepository
-from pgrelay.repositories.jobs import JobRepository
-from pgrelay.services.jobs import JobService
+from pgbaton import jobs
 
 from checkout.db import Runtime
-from checkout.models import Product
-from checkout.orders import CheckoutError, get_order, place_order
+from checkout.orders import CheckoutError, RetryRefused, get_order, place_order, retry_failed_message
 from checkout.stats import WINDOWS, get_stats
 
 log = logging.getLogger("checkout.api")
@@ -48,6 +42,9 @@ DASHBOARD_HEADERS = {
     "content-security-policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
     "x-content-type-options": "nosniff",
 }
+# Dashboard vocabulary -> pgbaton's outbox statuses.
+JOB_STATUS_FILTER = {"dead": "failed", "done": "delivered", "pending": "pending",
+                     "failed": "failed", "delivered": "delivered"}
 
 
 def error(status: int, code: str, message: str, details: Any = None) -> JSONResponse:
@@ -59,19 +56,25 @@ def error(status: int, code: str, message: str, details: Any = None) -> JSONResp
 
 def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
     settings = runtime.settings
+    pool = runtime.pool
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if manage_runtime:
+            await runtime.open()
         yield
         if manage_runtime:
             await runtime.close()
 
-    app = FastAPI(title="Checkout API", version="2.0.0", lifespan=lifespan, docs_url="/docs", redoc_url=None)
-    job_service = JobService(JobRepository(), AttemptRepository())
+    app = FastAPI(title="Checkout API", version="3.0.0", lifespan=lifespan, docs_url="/docs", redoc_url=None)
 
     @app.exception_handler(CheckoutError)
     async def _checkout_error(_: Request, exc: CheckoutError) -> JSONResponse:
         return error(exc.status, exc.code, exc.message, exc.details)
+
+    @app.exception_handler(RetryRefused)
+    async def _retry_refused(_: Request, exc: RetryRefused) -> JSONResponse:
+        return error(exc.status, exc.code, exc.message)
 
     @app.exception_handler(Exception)
     async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
@@ -102,30 +105,25 @@ def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, bool]:
-        async with runtime.session_factory() as session:
-            await session.execute(text("SELECT 1"))
+        async with pool.connection() as conn:
+            await conn.execute("SELECT 1")
         return {"ok": True}
 
     @app.get("/products")
     async def products() -> dict[str, Any]:
-        async with runtime.session_factory() as session:
-            rows = (await session.scalars(select(Product).order_by(Product.sku))).all()
+        async with pool.connection() as conn:
+            cur = await conn.execute("SELECT * FROM products ORDER BY sku")
+            rows = await cur.fetchall()
         return {"products": [
-            {"sku": p.sku, "name": p.name, "priceCents": p.price_cents, "stockOnHand": p.stock_on_hand,
-             "stockReserved": p.stock_reserved, "available": p.stock_on_hand - p.stock_reserved}
+            {"sku": p["sku"], "name": p["name"], "priceCents": p["price_cents"], "stockOnHand": p["stock_on_hand"],
+             "stockReserved": p["stock_reserved"], "available": p["stock_on_hand"] - p["stock_reserved"]}
             for p in rows
         ]}
 
     @app.post("/orders")
     async def create_order(request: Request, idempotency_key: str | None = Header(default=None)) -> JSONResponse:
-        if idempotency_key is not None and not 8 <= len(idempotency_key) <= 200:
-            raise CheckoutError(400, "invalid_idempotency_key", "Idempotency-Key must be 8-200 characters")
         body = await read_json(request)
-        order, replayed = await place_order(
-            runtime.session_factory, runtime.relay, body,
-            idempotency_key=idempotency_key, queue_name=settings.queue_name,
-            max_attempts=settings.job_max_attempts, timeout_seconds=settings.job_timeout_seconds,
-        )
+        order, replayed = await place_order(pool, body, idempotency_key=idempotency_key)
         headers = {"location": f"/orders/{order['id']}"}
         if replayed:
             headers["idempotent-replayed"] = "true"
@@ -135,8 +133,8 @@ def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
 
     @app.get("/orders/{order_id}")
     async def read_order(order_id: str) -> dict[str, Any]:
-        async with runtime.session_factory() as session:
-            order = await get_order(session, order_id)
+        async with pool.connection() as conn:
+            order = await get_order(conn, order_id)
         if order is None:
             raise CheckoutError(404, "not_found", f"Order {order_id} not found")
         return order
@@ -155,39 +153,42 @@ def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
     async def stats(window: str = "15m") -> JSONResponse:
         if window not in WINDOWS:
             raise CheckoutError(400, "invalid_window", f"window must be one of {', '.join(WINDOWS)}")
-        async with runtime.session_factory() as session:
-            data = await get_stats(session, window=window, queue=settings.queue_name)
+        async with pool.connection() as conn:
+            data = await get_stats(conn, window=window, lease_seconds=settings.dispatcher_lease_seconds)
         return JSONResponse(data, headers={"cache-control": "no-store"})
 
     @app.get("/admin/jobs", dependencies=admin)
     async def list_jobs(status: str | None = None) -> dict[str, Any]:
-        pgrelay_status = {"dead": "dead_letter", "running": "leased", "done": "succeeded"}.get(status or "", status)
-        async with runtime.session_factory() as session:
-            result = await job_service.list_jobs(
-                session, status=pgrelay_status, queue_name=settings.queue_name, kind=None, name=None,
-                dedupe_key=None, limit=200, offset=0, include_total=False,
+        if status is not None and status not in JOB_STATUS_FILTER:
+            raise CheckoutError(400, "invalid_status", f"status must be one of {', '.join(JOB_STATUS_FILTER)}")
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id, key, destination, status, attempts, next_attempt_at, last_error FROM pgbaton.outbox"
+                " WHERE (%(status)s::text IS NULL OR status = %(status)s) ORDER BY id DESC LIMIT 200",
+                {"status": JOB_STATUS_FILTER.get(status or "")},
             )
+            rows = await cur.fetchall()
         return {"jobs": [
-            {"id": str(j.id), "orderId": j.dedupe_key, "type": j.name, "status": j.status,
-             "attempts": j.attempt_count, "maxAttempts": j.max_attempts, "lastError": j.last_error_message}
-            for j in result.items
+            {"id": r["id"], "orderId": r["key"], "type": r["destination"], "status": r["status"],
+             "attempts": r["attempts"], "lastError": r["last_error"]}
+            for r in rows
         ]}
 
-    @app.post("/admin/jobs/{job_id}/retry", dependencies=admin)
-    async def retry_job(job_id: str) -> JSONResponse:
-        try:
-            uuid = UUID(job_id)
-        except ValueError as exc:
-            raise CheckoutError(404, "not_found", f"Job {job_id} not found") from exc
-        async with runtime.session_factory() as session, session.begin():
-            try:
-                replay = await job_service.replay(session, job_id=uuid, force=False)
-            except JobNotFoundError as exc:
-                raise CheckoutError(404, "not_found", f"Job {job_id} not found") from exc
-            except JobStateConflictError as exc:
-                raise CheckoutError(409, "not_dead", f"Job {job_id} cannot be retried: {exc}") from exc
-        log.info("replayed job %s as %s", job_id, replay.new_job_id)
-        return JSONResponse({"id": str(replay.new_job_id), "replayOf": job_id, "status": replay.status}, 202)
+    @app.post("/admin/jobs/{message_id}/retry", dependencies=admin)
+    async def retry_job(message_id: str) -> JSONResponse:
+        if not message_id.isdigit() or len(message_id) > 18:
+            raise CheckoutError(404, "not_found", f"Message {message_id} not found")
+        async with pool.connection() as conn, conn.transaction():
+            retried = await retry_failed_message(conn, int(message_id))
+        log.info("retrying outbox message(s) %s", retried)
+        return JSONResponse({"retried": retried, "status": "pending"}, 202)
+
+    @app.post("/admin/scheduled/{name}/run", dependencies=admin)
+    async def run_scheduled(name: str) -> JSONResponse:
+        async with pool.connection() as conn:
+            if not await jobs.atrigger(conn, name):
+                raise CheckoutError(404, "not_found", f"No scheduled job named {name}")
+        return JSONResponse({"queued": name}, 202)
 
     @app.post("/admin/products/{sku}/restock", dependencies=admin)
     async def restock(sku: str, request: Request) -> dict[str, Any]:
@@ -195,14 +196,15 @@ def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
         qty = body.get("quantity") if isinstance(body, dict) else None
         if not isinstance(qty, int) or isinstance(qty, bool) or qty < 1:
             raise CheckoutError(400, "validation_failed", "quantity must be a positive integer")
-        async with runtime.session_factory() as session, session.begin():
-            row = (await session.execute(
-                update(Product).where(Product.sku == sku)
-                .values(stock_on_hand=Product.stock_on_hand + qty)
-                .returning(Product.sku, Product.stock_on_hand, Product.stock_reserved)
-            )).one_or_none()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE products SET stock_on_hand = stock_on_hand + %s WHERE sku = %s"
+                " RETURNING sku, stock_on_hand, stock_reserved",
+                (qty, sku),
+            )
+            row = await cur.fetchone()
         if row is None:
             raise CheckoutError(404, "not_found", f"Unknown SKU: {sku}")
-        return {"sku": row.sku, "stockOnHand": row.stock_on_hand, "stockReserved": row.stock_reserved}
+        return {"sku": row["sku"], "stockOnHand": row["stock_on_hand"], "stockReserved": row["stock_reserved"]}
 
     return app

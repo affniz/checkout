@@ -1,21 +1,25 @@
-"""HTTP client for the external services, with failures mapped to PgRelay's retry semantics."""
+"""HTTP client for the external services, with failures mapped to pgbaton's outbox rules:
+any exception means "retry later", PermanentFailure means "give up now"."""
 
 import asyncio
 from typing import Any
 
 import httpx
-
-from pgrelay.errors import PermanentJobError, RetryableJobError
+from pgbaton import PermanentFailure
 
 RETRYABLE_STATUSES = {408, 425, 429}
+
+
+class ServiceUnavailable(Exception):
+    """A transient failure: timeout, network error, 5xx, 408, 425 or 429. Retried."""
 
 
 class ServiceClient:
     """Calls the email, warehouse and billing APIs.
 
-    Every call carries an Idempotency-Key derived from the order, so when PgRelay
-    retries a job (it delivers at least once) the provider returns the original
-    result instead of sending a second email or creating a second invoice.
+    Every call carries an Idempotency-Key derived from the order. pgbaton delivers each
+    message at least once, so when a delivery is retried the provider returns the
+    original result instead of sending a second email or creating a second invoice.
     """
 
     def __init__(self, http: httpx.AsyncClient, base_url: str, timeout_seconds: float) -> None:
@@ -41,13 +45,13 @@ class ServiceClient:
                     timeout=self.timeout_seconds,
                 )
         except (TimeoutError, httpx.TimeoutException) as exc:
-            raise RetryableJobError(f"POST {path} timed out after {self.timeout_seconds:g}s") from exc
+            raise ServiceUnavailable(f"POST {path} timed out after {self.timeout_seconds:g}s") from exc
         except httpx.TransportError as exc:
-            raise RetryableJobError(f"POST {path} failed: {exc!r}") from exc
+            raise ServiceUnavailable(f"POST {path} failed: {exc!r}") from exc
 
         if response.is_success:
             return response.json()
         message = f"POST {path} responded {response.status_code}: {response.text[:300]}"
         if response.status_code >= 500 or response.status_code in RETRYABLE_STATUSES:
-            raise RetryableJobError(message)
-        raise PermanentJobError(message)
+            raise ServiceUnavailable(message)
+        raise PermanentFailure(message)

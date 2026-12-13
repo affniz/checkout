@@ -1,1 +1,1 @@
-"""Order & checkout backend: transactional outbox and reliable jobs on PostgreSQL with PgRelay."""
+"""Order & checkout backend: transactional outbox, idempotency keys and scheduled jobs on PostgreSQL with pgbaton."""

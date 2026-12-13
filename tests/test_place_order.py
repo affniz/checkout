@@ -1,97 +1,90 @@
-"""Placing an order: one PostgreSQL transaction writes the order and its four PgRelay jobs."""
+"""Placing an order: one transaction writes the order and its four outbox messages, and
+pgbaton's idempotency keys make repeats safe."""
 
 import asyncio
+import json
 
+import psycopg
 import pytest
-from sqlalchemy import text
 
-from pgrelay.errors import RepositoryError
-
-from checkout.orders import CheckoutError, JOB_NAMES, place_order
-from conftest import order_body
+from checkout.orders import JOB_NAMES, CheckoutError, place_order
+from conftest import order_body, query, scalar
 
 
-async def scalar(runtime, sql, **params):
-    async with runtime.session_factory() as session:
-        return await session.scalar(text(sql), params)
-
-
-async def test_order_and_its_four_jobs_are_written_together(runtime):
-    order, replayed = await place_order(runtime.session_factory, runtime.relay,
-                                        order_body(("MUG-001", 2), ("TEE-001", 1)))
+async def test_order_and_its_four_messages_are_written_together(runtime):
+    order, replayed = await place_order(runtime.pool, order_body(("MUG-001", 2), ("TEE-001", 1)))
     assert not replayed
     assert order["status"] == "processing"
     assert order["totalCents"] == 2 * 1200 + 2500
     assert order["stock"] == {"status": "pending", "error": None}
 
-    async with runtime.session_factory() as session:
-        jobs = (await session.execute(text(
-            "SELECT name, status, priority, idempotency_key, dedupe_key, queue_name "
-            "FROM pgrelay_job ORDER BY priority DESC, name"
-        ))).mappings().all()
-    assert sorted(j["name"] for j in jobs) == sorted(JOB_NAMES)
-    assert {j["status"] for j in jobs} == {"pending"}
-    assert {j["dedupe_key"] for j in jobs} == {order["id"]}
-    assert {j["queue_name"] for j in jobs} == {"orders"}
-    assert jobs[0]["name"] == "reserve_stock" and jobs[0]["priority"] > jobs[1]["priority"]
-    assert {j["idempotency_key"] for j in jobs} == {f"{order['id']}:{n}" for n in JOB_NAMES}
+    messages = await query(runtime, "SELECT destination, topic, key, payload, status FROM pgbaton.outbox ORDER BY id")
+    assert [m["destination"] for m in messages] == JOB_NAMES
+    assert {m["topic"] for m in messages} == {"order.placed"}
+    assert {m["key"] for m in messages} == {order["id"]}
+    assert {m["status"] for m in messages} == {"pending"}
+    assert messages[0]["payload"] == {"order_id": order["id"]}
+    assert [j["status"] for j in order["jobs"]] == ["pending"] * 4
 
 
-async def test_a_failing_job_insert_rolls_back_the_whole_order(runtime):
-    # Make PgRelay's INSERT of the last job fail inside the checkout transaction.
-    async with runtime.engine.begin() as conn:
-        await conn.execute(text("""
-            CREATE OR REPLACE FUNCTION fail_billing_job() RETURNS trigger AS $$
+async def test_a_failing_message_insert_rolls_back_the_whole_order(runtime):
+    async with runtime.pool.connection() as conn:
+        await conn.execute("""
+            CREATE OR REPLACE FUNCTION fail_billing_message() RETURNS trigger AS $$
             BEGIN
-              IF NEW.name = 'sync_billing' THEN RAISE EXCEPTION 'injected failure'; END IF;
+              IF NEW.destination = 'sync_billing' THEN RAISE EXCEPTION 'injected failure'; END IF;
               RETURN NEW;
-            END $$ LANGUAGE plpgsql"""))
-        await conn.execute(text("CREATE TRIGGER fail_billing_job BEFORE INSERT ON pgrelay_job "
-                                "FOR EACH ROW EXECUTE FUNCTION fail_billing_job()"))
+            END $$ LANGUAGE plpgsql""")
+        await conn.execute("CREATE TRIGGER fail_billing_message BEFORE INSERT ON pgbaton.outbox "
+                           "FOR EACH ROW EXECUTE FUNCTION fail_billing_message()")
     try:
-        # PgRelay wraps the database error and rolls back our session.
-        with pytest.raises(RepositoryError) as exc:
-            await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 1)),
-                              idempotency_key="atomic-test-1")
-        assert "injected failure" in str(exc.value.__cause__)
+        with pytest.raises(psycopg.errors.RaiseException, match="injected failure"):
+            await place_order(runtime.pool, order_body(("MUG-001", 1)), idempotency_key="atomic-test-1")
     finally:
-        async with runtime.engine.begin() as conn:
-            await conn.execute(text("DROP TRIGGER fail_billing_job ON pgrelay_job"))
-            await conn.execute(text("DROP FUNCTION fail_billing_job()"))
+        async with runtime.pool.connection() as conn:
+            await conn.execute("DROP TRIGGER fail_billing_message ON pgbaton.outbox")
+            await conn.execute("DROP FUNCTION fail_billing_message()")
 
-    assert await scalar(runtime, "SELECT count(*) FROM orders") == 0
-    assert await scalar(runtime, "SELECT count(*) FROM order_items") == 0
-    assert await scalar(runtime, "SELECT count(*) FROM pgrelay_job") == 0
+    for table in ("orders", "order_items", "pgbaton.outbox", "pgbaton.idempotency_keys"):
+        assert await scalar(runtime, f"SELECT count(*) FROM {table}") == 0, table
 
-    # And the same key works afterwards: nothing half-written is left behind.
-    order, replayed = await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 1)),
-                                        idempotency_key="atomic-test-1")
+    # The key's claim rolled back too, so the same key works now.
+    order, replayed = await place_order(runtime.pool, order_body(("MUG-001", 1)), idempotency_key="atomic-test-1")
     assert not replayed and order["id"].startswith("ord_")
 
 
-async def test_idempotency_key_returns_the_same_order(runtime):
+async def test_a_repeated_key_replays_the_first_response(runtime):
     body = order_body(("MUG-001", 1))
-    first, replayed1 = await place_order(runtime.session_factory, runtime.relay, body, idempotency_key="same-key-1")
-    second, replayed2 = await place_order(runtime.session_factory, runtime.relay, body, idempotency_key="same-key-1")
+    first, replayed1 = await place_order(runtime.pool, body, idempotency_key="same-key-1")
+    second, replayed2 = await place_order(runtime.pool, body, idempotency_key="same-key-1")
     assert (replayed1, replayed2) == (False, True)
-    assert first["id"] == second["id"]
+    assert json.dumps(first) == json.dumps(second)  # identical, key order included
     assert await scalar(runtime, "SELECT count(*) FROM orders") == 1
-    assert await scalar(runtime, "SELECT count(*) FROM pgrelay_job") == 4
+    assert await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox") == 4
 
     with pytest.raises(CheckoutError) as exc:
-        await place_order(runtime.session_factory, runtime.relay, order_body(("MUG-001", 2)),
-                          idempotency_key="same-key-1")
+        await place_order(runtime.pool, order_body(("MUG-001", 2)), idempotency_key="same-key-1")
     assert (exc.value.status, exc.value.code) == (422, "idempotency_key_reused")
+
+
+async def test_a_failed_request_is_not_remembered(runtime):
+    # Out of stock: refused, and the key isn't used up. After a restock the same
+    # request with the same key goes through.
+    with pytest.raises(CheckoutError) as exc:
+        await place_order(runtime.pool, order_body(("LAMP-001", 2)), idempotency_key="lamp-key-1")
+    assert exc.value.code == "insufficient_stock"
+    async with runtime.pool.connection() as conn:
+        await conn.execute("UPDATE products SET stock_on_hand = 2 WHERE sku = 'LAMP-001'")
+    order, replayed = await place_order(runtime.pool, order_body(("LAMP-001", 2)), idempotency_key="lamp-key-1")
+    assert not replayed and order["items"][0]["quantity"] == 2
 
 
 async def test_concurrent_requests_with_one_key_create_one_order(runtime):
     body = order_body(("TEE-001", 1))
-    results = await asyncio.gather(*[
-        place_order(runtime.session_factory, runtime.relay, body, idempotency_key="race-key-1") for _ in range(6)
-    ])
+    results = await asyncio.gather(*[place_order(runtime.pool, body, idempotency_key="race-key-1") for _ in range(6)])
     assert len({order["id"] for order, _ in results}) == 1
     assert sum(not replayed for _, replayed in results) == 1
-    assert await scalar(runtime, "SELECT count(*) FROM pgrelay_job") == 4
+    assert await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox") == 4
 
 
 @pytest.mark.parametrize("body, field", [
@@ -103,29 +96,34 @@ async def test_concurrent_requests_with_one_key_create_one_order(runtime):
 ])
 async def test_validation(runtime, body, field):
     with pytest.raises(CheckoutError) as exc:
-        await place_order(runtime.session_factory, runtime.relay, body)
+        await place_order(runtime.pool, body)
     assert exc.value.code == "validation_failed"
     assert field in [d["field"] for d in exc.value.details]
 
 
+async def test_idempotency_key_length(runtime):
+    with pytest.raises(CheckoutError) as exc:
+        await place_order(runtime.pool, order_body(("MUG-001", 1)), idempotency_key="k" * 256)
+    assert exc.value.code == "invalid_idempotency_key"
+
+
 async def test_unknown_sku(runtime):
     with pytest.raises(CheckoutError) as exc:
-        await place_order(runtime.session_factory, runtime.relay, order_body(("NOPE-1", 1)))
+        await place_order(runtime.pool, order_body(("NOPE-1", 1)))
     assert (exc.value.status, exc.value.code) == (422, "unknown_sku")
 
 
 async def test_duplicate_lines_are_merged(runtime):
-    order, _ = await place_order(runtime.session_factory, runtime.relay,
-                                 order_body(("MUG-001", 1), ("MUG-001", 2)))
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1), ("MUG-001", 2)))
     assert order["items"] == [{"sku": "MUG-001", "name": "Ceramic mug", "quantity": 3, "unitPriceCents": 1200}]
 
 
 async def test_stock_promised_to_unreserved_orders_counts(runtime):
-    # LAMP-001 has one unit. The first order hasn't been reserved by a worker
-    # yet, but it has promised the unit: the second checkout must be refused.
-    await place_order(runtime.session_factory, runtime.relay, order_body(("LAMP-001", 1)))
+    # LAMP-001 has one unit. The first order hasn't been reserved by a worker yet, but
+    # it has promised the unit: the second checkout must be refused.
+    await place_order(runtime.pool, order_body(("LAMP-001", 1)))
     with pytest.raises(CheckoutError) as exc:
-        await place_order(runtime.session_factory, runtime.relay, order_body(("LAMP-001", 1)))
+        await place_order(runtime.pool, order_body(("LAMP-001", 1)))
     assert (exc.value.status, exc.value.code) == (409, "insufficient_stock")
     assert exc.value.details == {"sku": "LAMP-001", "available": 0, "requested": 1}
 
@@ -133,8 +131,7 @@ async def test_stock_promised_to_unreserved_orders_counts(runtime):
 async def test_concurrent_checkouts_of_the_last_unit(runtime):
     async def attempt(i):
         try:
-            await place_order(runtime.session_factory, runtime.relay, order_body(("LAMP-001", 1)),
-                              idempotency_key=f"lamp-buyer-{i}")
+            await place_order(runtime.pool, order_body(("LAMP-001", 1)), idempotency_key=f"lamp-buyer-{i}")
             return "ok"
         except CheckoutError as exc:
             return exc.code
