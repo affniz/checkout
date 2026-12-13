@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Checkout operations</title>
+  <link rel="stylesheet" href="/dashboard/styles.css">
+  <script type="module" src="/dashboard/app.js"></script>
+</head>
+<body>
+  <div class="viz-root">
+    <header class="topbar">
+      <div>
+        <h1>Checkout operations</h1>
+        <p class="subtle" id="updated" aria-live="polite">Connecting…</p>
+      </div>
+      <div class="filters" role="toolbar" aria-label="Dashboard controls">
+        <div class="segmented" role="radiogroup" aria-label="Time window">
+          <button type="button" role="radio" data-window="15m" aria-checked="true">Last 15 min</button>
+          <button type="button" role="radio" data-window="1h" aria-checked="false">Last hour</button>
+          <button type="button" role="radio" data-window="24h" aria-checked="false">Last 24 h</button>
+        </div>
+        <button type="button" class="ghost" id="pause" aria-pressed="false">Pause</button>
+      </div>
+    </header>
+
+    <form id="auth" class="card auth" hidden>
+      <label for="token">This server needs an admin token (<code>ADMIN_TOKEN</code>).</label>
+      <div class="auth-row">
+        <input id="token" type="password" autocomplete="off" placeholder="Admin token" required>
+        <button type="submit">Unlock</button>
+      </div>
+      <p class="subtle" id="auth-error" role="alert"></p>
+    </form>
+
+    <main id="content">
+      <section class="kpis" aria-label="Key figures">
+        <div class="card hero" id="hero"></div>
+        <div class="tiles" id="tiles"></div>
+      </section>
+
+      <section class="card" aria-labelledby="attempts-title">
+        <div class="card-head">
+          <div>
+            <h2 id="attempts-title">Job attempts</h2>
+            <p class="subtle" id="attempts-sub"></p>
+          </div>
+          <div class="card-tools">
+            <ul class="legend" id="attempts-legend"></ul>
+            <button type="button" class="ghost small" id="attempts-table-toggle" aria-expanded="false" aria-controls="attempts-table">Table</button>
+          </div>
+        </div>
+        <div class="plot" id="attempts-plot"></div>
+        <div class="table-wrap" id="attempts-table" hidden></div>
+      </section>
+
+      <section class="card" aria-labelledby="pipeline-title">
+        <div class="card-head">
+          <div>
+            <h2 id="pipeline-title">Jobs by type</h2>
+            <p class="subtle">Status of the jobs of orders placed in the window · failure rate and run time of attempts in the window</p>
+          </div>
+          <ul class="legend" id="pipeline-legend"></ul>
+        </div>
+        <div class="table-wrap" id="pipeline"></div>
+      </section>
+
+      <div class="grid-2">
+        <section class="card" aria-labelledby="dead-title">
+          <div class="card-head">
+            <div>
+              <h2 id="dead-title">Dead jobs</h2>
+              <p class="subtle">Failed permanently or ran out of attempts. Fix the cause, then retry.</p>
+            </div>
+          </div>
+          <div class="table-wrap" id="dead"></div>
+        </section>
+
+        <section class="card" aria-labelledby="failures-title">
+          <div class="card-head">
+            <div>
+              <h2 id="failures-title">Recent failed attempts</h2>
+              <p class="subtle">Latest 12 in the window</p>
+            </div>
+          </div>
+          <div class="table-wrap" id="failures"></div>
+        </section>
+      </div>
+
+      <section class="card" aria-labelledby="orders-title">
+        <div class="card-head">
+          <div>
+            <h2 id="orders-title">Latest orders</h2>
+            <p class="subtle">Each dot is one of the order's jobs</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="orders"></div>
+      </section>
+
+      <div class="grid-2">
+        <section class="card" aria-labelledby="stock-title">
+          <div class="card-head">
+            <div>
+              <h2 id="stock-title">Stock</h2>
+              <p class="subtle">Committed = reserved + waiting for reservation · now</p>
+            </div>
+          </div>
+          <div id="stock"></div>
+        </section>
+
+        <section class="card" aria-labelledby="workers-title">
+          <div class="card-head">
+            <div>
+              <h2 id="workers-title">Workers</h2>
+              <p class="subtle">Attempts finished in the window · jobs running now</p>
+            </div>
+          </div>
+          <div class="table-wrap" id="workers"></div>
+        </section>
+      </div>
+    </main>
+    <div class="tooltip" id="tooltip" role="status" hidden></div>
+  </div>
+</body>
+</html>
