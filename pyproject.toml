@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "checkout"
+version = "2.0.0"
+description = "Order & checkout backend: transactional outbox and reliable jobs on PostgreSQL with PgRelay"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"   # PgRelay 0.1.2 supports 3.12 and 3.13
+dependencies = [
+  # Pinned exactly: PgRelay is 0.x and this project uses its worker, SDK and job services.
+  "pgrelay==0.1.2",
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.35,<1",
+  "sqlalchemy[asyncio]>=2.0.41,<2.1",
+  "asyncpg>=0.30,<1",
+  "httpx>=0.28,<1",
+  "pydantic>=2.11,<3",
+  "pydantic-settings>=2.10,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.25"]
+
+[project.scripts]
+checkout = "checkout.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+checkout = ["dashboard/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = ["ignore:No path_separator found:DeprecationWarning"]

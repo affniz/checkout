@@ -1,110 +1,217 @@
-# checkout-backend
+# checkout
 
-Order and checkout backend. Placing an order writes the order **and** its follow-up jobs in one database transaction (a transactional outbox). A worker then runs those jobs reliably:
+An order and checkout backend built on [PgRelay](https://pypi.org/project/pgrelay/), a
+PostgreSQL transactional outbox and job queue.
 
-| Job | What it does | Waits for |
-|---|---|---|
-| `reserve_stock` | Atomically reserves stock for every line, all-or-nothing | — |
-| `send_confirmation_email` | Sends the confirmation through the (fake) email provider | `reserve_stock` |
-| `notify_warehouse` | Creates a shipment in the (fake) warehouse API | `reserve_stock` |
-| `sync_billing` | Creates an invoice in the (fake) billing API | `reserve_stock` |
+Placing an order writes the order **and** its four jobs in one PostgreSQL
+transaction:
 
-It runs on Node ≥ 22.5 with no npm dependencies. It uses the built-in `node:sqlite` module (still marked experimental in Node 22, so the scripts silence its warning) and `node:http`.
+| Job | What it does |
+| --- | --- |
+| `reserve_stock` | Reserves every line of the order, all or nothing |
+| `send_confirmation_email` | Sends the confirmation email |
+| `notify_warehouse` | Creates the shipment at the warehouse |
+| `sync_billing` | Creates the invoice in the (fake) billing API |
+
+Either the order and all four jobs are committed, or none of them are. PgRelay
+workers then run the jobs, with retries, backoff, leases and dead-lettering. A
+dashboard at `/dashboard` shows all of it live.
+
+Stack: Python 3.12+, FastAPI, SQLAlchemy 2 (async, asyncpg), PgRelay 0.1.2 and PostgreSQL.
 
 ## Run it
 
-```bash
-npm start          # fake services + API + worker in one process, seeds sample products
-npm test           # 22 tests (node:test)
-```
-
-Or run each part as its own process; all of them share one SQLite file:
+You need Python 3.12 or 3.13 and PostgreSQL. Docker is the quickest way to get PostgreSQL:
 
 ```bash
-npm run seed
-npm run fake-services                          # :4010
-npm run api                                    # :3000
-npm run worker                                 # start as many as you like
-FAKE_FAILURE_RATE=0.3 npm run fake-services    # 30% of calls fail in nasty ways
+docker compose up -d
 ```
 
+This starts PostgreSQL 16 on `localhost:5432` (user and password `postgres`) with
+two databases: `checkout`, and `checkout_test` for the tests.
+
+Install:
+
 ```bash
-curl -X POST localhost:3000/orders \
-  -H 'content-type: application/json' -H 'idempotency-key: cart-7f3a9c21' \
-  -d '{"customerEmail":"ada@example.com","items":[{"sku":"MUG-001","quantity":2}]}'
-curl localhost:3000/orders/ord_…      # status + per-job state, attempts, last error
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e '.[dev]'
 ```
+
+Run the whole stack in one process. This starts the fake email, warehouse and
+billing services, the API and a PgRelay worker, after running migrations and
+seeding four products:
+
+```bash
+checkout dev
+```
+
+Open http://127.0.0.1:3000/dashboard. In a second terminal, generate traffic:
+
+```bash
+checkout simulate --rate 3 --duration 300
+```
+
+To see retries and dead jobs, let the fake services fail some calls:
+
+```bash
+FAKE_FAILURE_RATE=0.15 JOB_MAX_ATTEMPTS=3 checkout dev
+```
+
+In production you run the pieces separately: `checkout migrate` once, then any
+number of `checkout api` and `checkout worker` processes. Workers coordinate
+through PostgreSQL alone (`FOR UPDATE SKIP LOCKED`), so you scale them by
+starting more.
+
+| Command | |
+| --- | --- |
+| `checkout migrate` | PgRelay's migrations, then this app's tables |
+| `checkout seed` | Sample products (idempotent) |
+| `checkout api` | HTTP API and dashboard on `$PORT` |
+| `checkout worker` | PgRelay worker for the `orders` queue; SIGTERM finishes in-flight jobs, then exits |
+| `checkout fake-services` | Fake email, warehouse and billing APIs on `$FAKE_SERVICES_PORT` |
+| `checkout dev` | All of the above in one process |
+| `checkout simulate` | Checkout traffic against a running API |
+
+## Tests
+
+```bash
+pytest
+```
+
+The suite runs against a real PostgreSQL database (`TEST_DATABASE_URL`, default
+`postgresql+asyncpg://postgres:postgres@localhost:5432/checkout_test`). The
+tests wipe that database. They run PgRelay's real worker, with the fake
+services mounted in-process.
+
+Covered:
+- A failing job insert rolls back the whole order.
+- Idempotency keys, including concurrent requests that share one key.
+- Validation.
+- Overselling, both from orders that aren't reserved yet and from concurrent checkouts of the last unit.
+- Retries that leave exactly one invoice.
+- Permanent failures.
+- Dead-lettering and replay.
+- Stock running out between checkout and reservation.
+- Two workers that never run a job twice.
+- The API, admin auth and the dashboard.
 
 ## Operations dashboard
 
-Open **http://localhost:3000/dashboard**. It refreshes every 2 s and covers the last 15 min, hour or 24 h. It shows:
+`/dashboard` refreshes every 2 seconds. It shows:
+- Orders and revenue.
+- The job backlog and how long the oldest job has waited.
+- Attempt outcomes over time (succeeded, will retry, dead).
+- Per-job-type status, failure rate and p50/p95 run time.
+- Dead jobs, each with a **Retry** button (a PgRelay replay).
+- Recent failures, latest orders and stock levels.
+- Workers, from PgRelay's heartbeats.
 
-- **Dead jobs and orders needing attention.** Each dead job has a **Retry** button.
-- **Headline figures:** orders, completed orders and time to complete, backlog, oldest waiting job (queue lag), attempt failure rate, active workers and expired leases.
-- **Job attempts over time:** succeeded, retried and dead, with a hover or keyboard tooltip and a table view.
-- **Each job type:** status split, failure rate, and p50/p95 run time.
-- **Recent failed attempts** with their error messages.
-- **Latest orders** with the state of each of their jobs.
-- **Stock committed** against stock on hand.
-- **Throughput per worker.**
+Everything is read from PgRelay's own tables (`pgrelay_job`, `pgrelay_attempt`,
+`pgrelay_worker`) plus the order tables. The data behind it is also available
+as JSON at `/admin/stats?window=15m|1h|24h`.
 
-Data comes from `GET /admin/stats` (`src/stats.js`). That endpoint reads a `job_attempts` log, which gets one row per attempt, written in the same transaction as the job's state change.
-
-To see the dashboard in action, put the system under load:
-
-```bash
-FAKE_FAILURE_RATE=0.15 npm start
-npm run simulate -- --rate 2 --duration 300   # in a second terminal
-```
-
-Set `ADMIN_TOKEN` to lock `/admin/*` (stats, retry, restock) behind `Authorization: Bearer <token>`. The dashboard asks for the token. **Without `ADMIN_TOKEN`, anyone who can reach the API can retry jobs and restock products.**
+Set `ADMIN_TOKEN` to protect `/admin/*`. The dashboard then asks for the token.
 
 ## API
 
-| Method & path | |
-|---|---|
-| `POST /orders` | `201` on create. Sending the same `Idempotency-Key` again returns `200` and the original order; the same key with a different body returns `422`. Errors: `400` validation, `409` insufficient stock, `415`, `422` unknown SKU |
-| `GET /orders/:id` | Order, items, invoice and shipment ids, and the state of each job |
-| `GET /products` | Catalogue with on-hand, reserved and available stock |
-| `GET /dashboard` | Operations dashboard |
-| `GET /admin/stats?window=15m\|1h\|24h` | Everything the dashboard shows, as JSON |
-| `GET /admin/jobs?status=dead` | Jobs that need an operator |
-| `POST /admin/jobs/:id/retry` | Re-queue a dead job (and the jobs cancelled because of it) |
-| `POST /admin/products/:sku/restock` | `{"quantity": n}` |
+| | |
+| --- | --- |
+| `POST /orders` | `{"customerEmail": "...", "items": [{"sku": "MUG-001", "quantity": 2}]}` with an optional `Idempotency-Key` header (8–200 chars). Returns `201` with the order. Repeating the key with the same body returns `200` and the same order; repeating it with a different body returns `422`. A product that can't cover the order returns `409 insufficient_stock`. |
+| `GET /orders/{id}` | The order, its stock status, the IDs from the external services, and each job's PgRelay status. `status` is `processing`, `completed` or `needs_attention`. |
+| `GET /products` | Products with on-hand, reserved and available counts |
+| `GET /health` | Database reachable |
+| `GET /admin/jobs?status=dead` | Jobs in the `orders` queue |
+| `POST /admin/jobs/{id}/retry` | Replay a dead job. Replaying twice returns the same new job. |
+| `POST /admin/products/{sku}/restock` | `{"quantity": 10}` |
+
+Errors look like `{"error": {"code": "...", "message": "...", "details": ...}}`.
 
 ## How it works
 
-**Checkout (`src/orders.js`)**: in one `BEGIN IMMEDIATE` transaction it validates the request, prices it from the catalogue, checks availability, and inserts the order, its items and the 4 jobs. Either all of it commits or none of it does. A test forces the 4th job insert to fail and asserts that nothing was written.
+**Checkout (one transaction).** `place_order` locks the ordered products
+(`SELECT … FOR UPDATE`, in id order so concurrent checkouts can't deadlock). It
+then checks availability. Available means on hand, minus reserved, minus
+quantities in orders whose reservation hasn't run yet, so two checkouts can't
+both take the last unit. It then inserts the order and its items, and calls
+PgRelay's `enqueue_handler(session=…)` four times **on the same session**.
+PgRelay doesn't commit; the transaction commits once, at the end.
 
-The availability check subtracts stock already reserved **and** stock claimed by orders whose `reserve_stock` hasn't run yet. Without that second part, a burst of checkouts could all see the same free stock and oversell (the first version of this code did exactly that under load). Because the check runs under the write lock, concurrent checkouts can't both take the last unit.
+Each job carries:
+- `idempotency_key = "<order>:<job>"`, so a job can never be enqueued twice for an order.
+- `dedupe_key = <order id>`, which is how an order finds its jobs.
+- A priority: `reserve_stock` runs ahead of the others.
 
-**Queue (`src/jobs/queue.js`)**:
-- **Claiming**: one `UPDATE … WHERE id = (SELECT …) RETURNING *` statement, so a job can never be claimed by two workers, even across processes. A claimable job is one that is due, or whose lease has expired, and whose dependency is `done`.
-- **Leases**: each claim gets a unique lease token. If a worker crashes, its jobs are picked up again once the lease expires. A worker that lost its lease can't complete the job or apply its effects.
-- **Retries**: exponential backoff with jitter (default base 1 s, cap 5 min, 8 attempts). `Retry-After` is honoured.
-- **Error classes**: timeouts, network errors, `408`, `429` and `5xx` are retried. Other `4xx` responses and "insufficient stock" fail immediately.
-- **Dead jobs**: a job that fails permanently is marked `dead`, its dependents are `cancelled`, and the order becomes `needs_attention`. When every job is `done`, the order becomes `completed`.
+**Workers.** `checkout worker` is PgRelay's `WorkerRunner` with this app's four
+handlers registered. PgRelay claims jobs with `FOR UPDATE SKIP LOCKED`, holds a
+lease and renews it with heartbeats, records every attempt in `pgrelay_attempt`,
+and decides each job's outcome:
 
-**Exactly-once effects on top of at-least-once delivery (`src/jobs/handlers.js`)**: a worker can die after doing the work but before recording it, so jobs may run more than once.
-- **External calls** send a stable `Idempotency-Key` (for example `ord_…:billing-invoice`), so a retry gets back the original invoice instead of a second one.
-- **Local writes** (stock reservation, saving invoice and shipment ids) are returned as `apply(db)` and committed in the *same transaction* that marks the job done.
+| Handler raises | PgRelay does |
+| --- | --- |
+| nothing | `succeeded` |
+| `RetryableJobError`: timeouts, network errors, 5xx/408/429, serialization failures or deadlocks | Retries after exponential backoff with jitter, up to `JOB_MAX_ATTEMPTS`, then `dead_letter` |
+| `PermanentJobError` or any other exception, e.g. a 4xx from a service | `dead_letter` at once |
 
-**Fake services (`src/fake-services.js`)**: email, warehouse and billing endpoints that honour idempotency keys. They can fail in four ways:
-- `error_before` (503)
-- `error_after` (does the work, then returns 500)
-- `timeout` (does the work, then hangs)
-- `reject` (400)
+A worker that dies loses its lease, and the job goes back to the queue.
 
-Failures happen randomly (`FAKE_FAILURE_RATE`) or can be queued with `POST /_faults`. Inspect their state with `GET /_state`.
+**Ordering without job dependencies.** PgRelay has no "run B after A", so the
+email, warehouse and billing handlers wait for the order's stock reservation.
+They poll for up to `RESERVATION_WAIT_SECONDS`, which covers `reserve_stock`
+running alongside them. After that they hand the attempt back as retryable. If
+the reservation **failed**, they fail permanently, because stock was missing,
+and no confirmation, shipment or invoice goes out for it. Restock and retry
+the dead jobs from the dashboard, and the order completes.
+
+**At-least-once, made safe.** PgRelay records a job's outcome in a separate
+transaction after the handler returns. A crash in between means the handler runs
+again, so every handler is idempotent:
+- The reservation checks the order's `stock_status` under a row lock.
+- External calls send a stable `Idempotency-Key` (`<order>:billing-invoice` and so on), which the services honour.
+- The fake billing API creates an invoice and then returns 500 or hangs. The retry gets the same invoice back, and the tests check there's exactly one.
+
+**Order status** is derived from the most recent PgRelay job of each type for
+the order, so a replay supersedes the dead job it replaced:
+- Any job dead or cancelled → `needs_attention`.
+- All four succeeded → `completed`.
+- Otherwise → `processing`.
 
 ## Configuration (env)
 
-`PORT`, `DB_PATH`, `ADMIN_TOKEN`, `SERVICES_URL`, `FAKE_SERVICES_PORT`, `FAKE_FAILURE_RATE`, `FAKE_LATENCY_MS`, `HTTP_TIMEOUT_MS`, `WORKER_CONCURRENCY`, `WORKER_POLL_MS`, `WORKER_LEASE_MS`, `JOB_MAX_ATTEMPTS`, `JOB_BACKOFF_BASE_MS`, `JOB_BACKOFF_MAX_MS`. Defaults are in `src/config.js`.
+| Variable | Default | |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5432/checkout` | Must be `postgresql+asyncpg://`. It is also used for PgRelay. |
+| `PORT` | `3000` | API |
+| `ADMIN_TOKEN` | unset | Protects `/admin/*` |
+| `SERVICES_URL` | `http://127.0.0.1:4010` | Base URL of the email, warehouse and billing APIs |
+| `HTTP_TIMEOUT_SECONDS` | `5` | Per external call |
+| `QUEUE_NAME` | `orders` | PgRelay queue |
+| `JOB_MAX_ATTEMPTS` | `8` | Before dead-lettering |
+| `JOB_TIMEOUT_SECONDS` | `30` | PgRelay handler timeout |
+| `WORKER_CONCURRENCY` | `8` | Jobs in flight per worker process |
+| `WORKER_POLL_INTERVAL_SECONDS` | `0.25` | |
+| `WORKER_LEASE_SECONDS` | `30` | |
+| `RETRY_BASE_SECONDS` / `RETRY_MAX_SECONDS` | `1` / `300` | Backoff |
+| `RESERVATION_WAIT_SECONDS` | `3` | How long dependent jobs wait in-process for the reservation |
+| `FAKE_FAILURE_RATE` / `FAKE_LATENCY_MS` | `0` / `0` | Fake services only |
 
-## Known limits / next steps
+Settings can also go in a `.env` file.
 
-- **SQLite has one writer**, which suits a single host. On Postgres the same design maps to `SELECT … FOR UPDATE SKIP LOCKED`.
-- **No compensation when a reservation fails** (for example, stock shrank after checkout). The order becomes `needs_attention` and an operator restocks and retries. A real shop would also email the customer or cancel the order.
-- **Leases are not extended while a job runs**, so `WORKER_LEASE_MS` must stay well above `HTTP_TIMEOUT_MS`.
-- **Order status is derived from jobs**: there is no payment step, cancellation or fulfilment lifecycle.
-- **Completed jobs and the `job_attempts` log are kept forever**: there is no retention or cleanup. The 24 h dashboard view reads every attempt in the window, so prune old attempts if volume grows.
+## Known limits and trade-offs
+
+- **The dependent jobs poll for the reservation.** In the normal case this is
+  fast, but a long backlog of `reserve_stock` jobs means retries for the other
+  three. A dependency-aware queue, or enqueuing the three from inside
+  `reserve_stock`, would avoid it. Enqueuing from `reserve_stock` would also mean
+  checkout no longer writes all four jobs atomically, which is the point of this
+  design, so it isn't done.
+- **Local writes are idempotent, not exactly-once.** A handler's database work
+  and PgRelay's "succeeded" are separate commits.
+- **Replaying a dead `reserve_stock` job.** An order whose reservation failed
+  no longer counts as promised stock at checkout. If it's replayed, it competes
+  for stock with newer orders. The reservation itself can never oversell.
+- **`DATABASE_URL` can't contain percent-encoded characters.** PgRelay
+  0.1.2's migrations pass the URL through a config parser that treats `%`
+  specially. Use `host:port`, not a socket path, and a password that doesn't
+  need encoding. `checkout migrate` fails with a clear message otherwise.
+- **The external services are fakes.** `services.py` is the only place to
+  change for real ones, as long as they accept an idempotency key.

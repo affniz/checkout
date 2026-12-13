@@ -28,7 +28,7 @@ const OUTCOMES = {
   dead: { label: 'Failed, dead', short: 'Dead', color: 'var(--critical)', icon: 'alert' },
 };
 const ORDER_STATUSES = {
-  placed: { label: 'In progress', color: 'var(--running)', icon: 'clock' },
+  processing: { label: 'In progress', color: 'var(--running)', icon: 'clock' },
   completed: { label: 'Completed', color: 'var(--good)', icon: 'check' },
   needs_attention: { label: 'Needs attention', color: 'var(--critical)', icon: 'alert' },
 };
@@ -189,7 +189,7 @@ function renderKpis(d) {
       value: fmtInt(activeWorkers),
       note: b.staleLeases
         ? statusLabel({ label: '', color: 'var(--warning)', icon: 'alert', darkGlyph: true }, `${b.staleLeases} expired lease${b.staleLeases === 1 ? '' : 's'}`)
-        : 'Finished a job in the last 30 s',
+        : 'Heartbeat in the last 30 s',
     },
   ];
   $('#tiles').replaceChildren(
@@ -481,7 +481,7 @@ function renderStock(d) {
 
 function renderWorkers(d) {
   const now = Date.parse(d.generatedAt);
-  if (!d.workers.length) return $('#workers').replaceChildren(el('div', { class: 'empty' }, 'No worker activity in this window'));
+  if (!d.workers.length) return $('#workers').replaceChildren(el('div', { class: 'empty' }, 'No workers have registered a heartbeat'));
   $('#workers').replaceChildren(
     el('table', {},
       el('thead', {}, el('tr', {}, el('th', {}, 'Worker'), el('th', { class: 'num' }, 'Attempts'), el('th', { class: 'num' }, 'Success'), el('th', { class: 'num' }, 'Running'), el('th', {}, 'Last seen'))),
