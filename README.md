@@ -3,6 +3,13 @@
 An order and checkout backend built on [pgbaton](https://github.com/affniz/pgbaton): a
 transactional outbox, idempotency keys and scheduled jobs on PostgreSQL.
 
+![The operations dashboard during a minute of simulated checkout traffic](docs/demo.gif)
+
+The dashboard during a minute of simulated traffic: 5 orders a second, 12% of service
+calls failing, and some cards declined. One email job is made to fail for good and is
+retried from the dashboard. [Watch it in full quality (MP4)](docs/demo.mp4).
+`docs/record-demo.js` records it again.
+
 Placing an order writes the order **and** five outbox messages in one PostgreSQL
 transaction. Each message goes to its own destination:
 
