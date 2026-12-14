@@ -36,11 +36,19 @@ CREATE TABLE IF NOT EXISTS orders (
     -- The customer's payment method: a token from the payment provider, never card data.
     payment_method        text,
     -- pending: not charged yet; paid; declined (the order is cancelled); failed: the
-    -- payment API couldn't be reached in time; not_required: placed before payments.
+    -- payment API couldn't be reached in time; refunding: a refund is on its way;
+    -- refunded; not_required: placed before payments.
     payment_status        text        NOT NULL DEFAULT 'pending',
     payment_id            text,
     payment_error         text,
+    refund_id             text,
+    refunded_at           timestamptz,
     email_message_id      text,
+    -- The "payment declined" email, for an order whose card was declined.
+    decline_email_id      text,
+    -- Set before the warehouse is first asked for a shipment. From then on the
+    -- warehouse may have the order, so it can no longer be cancelled, only refunded.
+    warehouse_requested_at timestamptz,
     warehouse_shipment_id text,
     billing_invoice_id    text,
     -- Set when the order is paid and shipped and the email and invoice exist. Order
@@ -115,12 +123,18 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_id text;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_error text;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refund_id text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_at timestamptz;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS decline_email_id text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS warehouse_requested_at timestamptz;
+UPDATE orders SET warehouse_requested_at = updated_at
+ WHERE warehouse_shipment_id IS NOT NULL AND warehouse_requested_at IS NULL;
 ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_stock_status_check;
 ALTER TABLE orders ADD CONSTRAINT orders_stock_status_check
     CHECK (stock_status IN ('pending', 'reserved', 'failed', 'shipped', 'released'));
 ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_payment_status_check;
 ALTER TABLE orders ADD CONSTRAINT orders_payment_status_check
-    CHECK (payment_status IN ('pending', 'paid', 'declined', 'failed', 'not_required'));
+    CHECK (payment_status IN ('pending', 'paid', 'declined', 'failed', 'refunding', 'refunded', 'not_required'));
 WITH shipped AS (
     UPDATE orders SET stock_status = 'shipped'
      WHERE stock_status = 'reserved' AND warehouse_shipment_id IS NOT NULL RETURNING id

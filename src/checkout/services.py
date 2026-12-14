@@ -23,12 +23,12 @@ class PaymentDeclined(PermanentFailure):
 
 
 class ServiceClient:
-    """Calls the payments, email, warehouse and billing APIs.
+    """Calls the payments (and refunds), email, warehouse and billing APIs.
 
     Every call carries an Idempotency-Key derived from the order. pgbaton delivers each
     message at least once, so when a delivery is retried the provider returns the
-    original result instead of charging twice, sending a second email or creating a
-    second invoice.
+    original result instead of charging or refunding twice, sending a second email or
+    creating a second invoice.
     """
 
     def __init__(self, http: httpx.AsyncClient, base_url: str, timeout_seconds: float) -> None:
@@ -39,6 +39,9 @@ class ServiceClient:
     async def take_payment(self, payment: dict[str, Any], key: str) -> dict[str, Any]:
         """The payment, or PaymentDeclined."""
         return await self._post("/payments", payment, key)
+
+    async def refund_payment(self, refund: dict[str, Any], key: str) -> dict[str, Any]:
+        return await self._post("/refunds", refund, key)
 
     async def send_email(self, message: dict[str, Any], key: str) -> dict[str, Any]:
         return await self._post("/email/messages", message, key)

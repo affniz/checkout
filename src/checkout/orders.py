@@ -1,11 +1,12 @@
 """Checkout: validate, price, check stock, and write the order plus its outbox messages
-in one transaction. Also what operators do to orders: retry and cancel.
+in one transaction. Also what operators do to orders: retry, cancel and refund.
 
 pgbaton does the two hard parts:
   - aidempotent() claims the Idempotency-Key in the same transaction, so one request per
     key does the work and duplicates (even concurrent ones) get its response back;
   - aemit_many() writes the five outbox messages in the same transaction, so they
-    commit if and only if the order does.
+    commit if and only if the order does. Later changes do the same: a refund is
+    requested in the transaction that cancels or refunds the order.
 
 Locks are always taken in the same order, so these can't deadlock with each other or
 with the handlers: an order's outbox messages, then the order, then its products.
@@ -28,9 +29,16 @@ SEND_CONFIRMATION_EMAIL = "send_confirmation_email"
 NOTIFY_WAREHOUSE = "notify_warehouse"
 SYNC_BILLING = "sync_billing"
 JOB_NAMES = [RESERVE_STOCK, TAKE_PAYMENT, SEND_CONFIRMATION_EMAIL, NOTIFY_WAREHOUSE, SYNC_BILLING]
-# The jobs that only run once the order is paid. A cancelled order was never paid, so
-# none of them did anything for it.
+# The jobs that only run once the order is paid.
 AFTER_PAYMENT = [SEND_CONFIRMATION_EMAIL, NOTIFY_WAREHOUSE, SYNC_BILLING]
+# Jobs only some orders get, emitted later in the transaction that calls for them.
+SEND_PAYMENT_DECLINED_EMAIL = "send_payment_declined_email"
+REFUND_PAYMENT = "refund_payment"
+EXTRA_JOBS = [SEND_PAYMENT_DECLINED_EMAIL, REFUND_PAYMENT]
+ALL_JOBS = JOB_NAMES + EXTRA_JOBS
+# For a cancelled order: the column that shows whether the job's work was done.
+EFFECT_COLUMN = {TAKE_PAYMENT: "payment_id", SEND_CONFIRMATION_EMAIL: "email_message_id",
+                 NOTIFY_WAREHOUSE: "warehouse_shipment_id", SYNC_BILLING: "billing_invoice_id"}
 TOPIC = "order.placed"
 
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -252,9 +260,9 @@ async def retry_failed_message(conn: AsyncConnection, message_id: int) -> list[i
 
 
 async def cancel_order(conn: AsyncConnection, public_id: str) -> list[int]:
-    """Cancel an order that hasn't been paid, and release its stock, in the caller's
-    transaction. For an order whose payment failed for good (say, the payment API was
-    down for longer than the retries cover), or that is stuck without stock.
+    """Cancel an order, in the caller's transaction: release its stock and, if it was
+    paid, refund the payment. Possible until the warehouse has been asked to ship it;
+    after that, refund_order() gives the money back.
 
     Its failed messages get one more attempt, in which they find the order cancelled
     and do nothing, so nothing is left failed. Returns their ids.
@@ -264,12 +272,13 @@ async def cancel_order(conn: AsyncConnection, public_id: str) -> list[int]:
         raise Refused(404, "not_found", f"Order {public_id} not found")
     if order["cancelled_at"] is not None:
         return []
-    if order["payment_status"] in ("paid", "not_required"):
-        raise Refused(409, "order_paid", f"Order {public_id} is paid; refunds aren't supported")
     if any(m["destination"] == TAKE_PAYMENT and m["status"] == "pending" for m in messages):
         # It may be charging the card right now.
         raise Refused(409, "payment_in_progress",
-                      f"Order {public_id} is still being charged; cancel it once its payment has failed")
+                      f"Order {public_id} is still being charged; try again once its payment has gone through or failed")
+    if order["warehouse_requested_at"] is not None:
+        raise Refused(409, "with_warehouse",
+                      f"The warehouse already has order {public_id}; refund it instead")
 
     await conn.execute(
         "UPDATE orders SET cancelled_at = now(), cancel_reason = 'cancelled_by_operator', updated_at = now()"
@@ -277,34 +286,68 @@ async def cancel_order(conn: AsyncConnection, public_id: str) -> list[int]:
         (order["id"],),
     )
     await release_stock(conn, order)
+    if order["payment_status"] == "paid":
+        await _request_refund(conn, order)
     ids = [m["id"] for m in messages if m["status"] == "failed"]
     for mid in ids:
         await outbox.aretry(conn, mid)
     return ids
 
 
+async def refund_order(conn: AsyncConnection, public_id: str) -> None:
+    """Refund a paid order in full, in the caller's transaction, whatever stage it has
+    reached: the refund_payment job gives the money back. Nothing else about the order
+    changes; to stop it as well, cancel it (before the warehouse has it). Refunding a
+    refunded order again does nothing."""
+    _, order = await _lock_order(conn, public_id)
+    if order is None:
+        raise Refused(404, "not_found", f"Order {public_id} not found")
+    if order["payment_status"] in ("refunding", "refunded"):
+        return
+    if order["payment_status"] != "paid":
+        raise Refused(409, "not_paid", f"Order {public_id} has no payment to refund ({order['payment_status']})")
+    await _request_refund(conn, order)
+
+
+async def _request_refund(conn: AsyncConnection, order: dict[str, Any]) -> None:
+    await conn.execute("UPDATE orders SET payment_status = 'refunding', updated_at = now() WHERE id = %s",
+                       (order["id"],))
+    await pgbaton.aemit(conn, "order.refund_requested", {"order_id": order["public_id"]},
+                        destination=REFUND_PAYMENT, key=order["public_id"])
+
+
 # ---------------------------------------------------------------- reading orders
 
 
 def derive_order_status(cancelled: bool, completed: bool, job_statuses: list[str]) -> str:
-    """cancelled | completed | needs_attention | processing."""
+    """needs_attention | cancelled | completed | processing. A failed job comes first:
+    a refund that failed needs someone whether or not the order is done."""
+    if "failed" in job_statuses:
+        return "needs_attention"
     if cancelled:
         return "cancelled"
     if completed:
         return "completed"
-    if "failed" in job_statuses:
-        return "needs_attention"
     return "processing"
 
 
+def job_applies(order: dict[str, Any], name: str) -> bool:
+    """Whether the order has (or had) this job: every order has the first five."""
+    if name == SEND_PAYMENT_DECLINED_EMAIL:
+        return order["payment_status"] == "declined"
+    if name == REFUND_PAYMENT:
+        return order["payment_status"] in ("refunding", "refunded")
+    return True
+
+
 def job_status(order: dict[str, Any], name: str, message: dict[str, Any] | None) -> str:
-    """pgbaton's status for the message (pending, delivered or failed), except for a
-    cancelled order: its payment was declined, and the jobs after payment were skipped.
-    A missing message was delivered and later pruned."""
-    if order["cancelled_at"] is not None:
-        if name == TAKE_PAYMENT:
-            return "declined" if order["payment_status"] == "declined" else "skipped"
-        if name in AFTER_PAYMENT:
+    """pgbaton's status for the message (pending, delivered or failed). A missing
+    message was delivered and later pruned. For a cancelled order, a job that found the
+    order cancelled and did nothing is "skipped", and a declined payment "declined"."""
+    if order["cancelled_at"] is not None and name in EFFECT_COLUMN:
+        if name == TAKE_PAYMENT and order["payment_status"] == "declined":
+            return "declined"
+        if order[EFFECT_COLUMN[name]] is None and (message is None or message["status"] != "failed"):
             return "skipped"
     return "delivered" if message is None else message["status"]
 
@@ -353,7 +396,7 @@ async def get_order(conn: AsyncConnection, public_id: str) -> dict[str, Any] | N
     )
     items = await cur.fetchall()
     messages = (await jobs_by_order(conn, [public_id]))[public_id]
-    jobs = [_job_view(order, name, messages.get(name)) for name in JOB_NAMES]
+    jobs = [_job_view(order, name, messages.get(name)) for name in ALL_JOBS if job_applies(order, name)]
     return {
         "id": order["public_id"],
         "status": derive_order_status(order["cancelled_at"] is not None, order["completed_at"] is not None,
@@ -365,7 +408,8 @@ async def get_order(conn: AsyncConnection, public_id: str) -> dict[str, Any] | N
                    "unitPriceCents": i["unit_price_cents"]} for i in items],
         "stock": {"status": order["stock_status"], "error": order["stock_error"]},
         "payment": {"status": order["payment_status"], "method": order["payment_method"],
-                    "paymentId": order["payment_id"], "error": order["payment_error"]},
+                    "paymentId": order["payment_id"], "error": order["payment_error"],
+                    "refundId": order["refund_id"], "refundedAt": _iso(order["refunded_at"])},
         "emailMessageId": order["email_message_id"],
         "warehouseShipmentId": order["warehouse_shipment_id"],
         "billingInvoiceId": order["billing_invoice_id"],

@@ -17,7 +17,8 @@ async def test_order_and_its_five_messages_are_written_together(runtime):
     assert order["status"] == "processing"
     assert order["totalCents"] == 2 * 1200 + 2500
     assert order["stock"] == {"status": "pending", "error": None}
-    assert order["payment"] == {"status": "pending", "method": "pm_card_visa", "paymentId": None, "error": None}
+    assert order["payment"] == {"status": "pending", "method": "pm_card_visa", "paymentId": None, "error": None,
+                                "refundId": None, "refundedAt": None}
 
     messages = await query(runtime, "SELECT destination, topic, key, payload, status FROM pgbaton.outbox ORDER BY id")
     assert [m["destination"] for m in messages] == JOB_NAMES

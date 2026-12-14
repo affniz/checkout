@@ -14,6 +14,8 @@ Payments are declined (402) for these test payment methods, and taken for any ot
   pm_card_declined            generic_decline
   pm_card_insufficient_funds  insufficient_funds
 
+A refund (POST /refunds) must name a payment the fake took, for at most its amount.
+
 GET /_state shows everything received; POST /_reset clears it.
 """
 
@@ -29,7 +31,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-SERVICES = ("payments", "email", "warehouse", "billing")
+SERVICES = ("payments", "refunds", "email", "warehouse", "billing")
 DECLINES = {"pm_card_declined": "generic_decline", "pm_card_insufficient_funds": "insufficient_funds"}
 MODES = ("error_before", "error_after", "timeout", "reject")
 
@@ -45,6 +47,7 @@ class FakeState:
     hang_seconds: float = 30.0
     rng: random.Random = field(default_factory=random.Random)
     payments: list[dict[str, Any]] = field(default_factory=list)
+    refunds: list[dict[str, Any]] = field(default_factory=list)
     emails: list[dict[str, Any]] = field(default_factory=list)
     shipments: list[dict[str, Any]] = field(default_factory=list)
     invoices: list[dict[str, Any]] = field(default_factory=list)
@@ -67,12 +70,12 @@ class FakeState:
         return None
 
     def reset(self) -> None:
-        for items in (self.payments, self.emails, self.shipments, self.invoices, self.requests, self.faults):
+        for items in (self.payments, self.refunds, self.emails, self.shipments, self.invoices, self.requests, self.faults):
             items.clear()
         self.idempotency.clear()
 
     def snapshot(self) -> dict[str, Any]:
-        return {"payments": self.payments, "emails": self.emails, "shipments": self.shipments, "invoices": self.invoices,
+        return {"payments": self.payments, "refunds": self.refunds, "emails": self.emails, "shipments": self.shipments, "invoices": self.invoices,
                 "requests": self.requests, "queuedFaults": len(self.faults)}
 
 
@@ -98,6 +101,23 @@ def create_fake_services(
                "currency": b["currency"], "status": "succeeded"}
         state.payments.append(pay)
         return 201, {"paymentId": pay["paymentId"], "status": "succeeded"}
+
+    def validate_refund(b: dict[str, Any]) -> str | None:
+        amount = b.get("amountCents")
+        ok = isinstance(b.get("paymentId"), str) and isinstance(amount, int) and amount > 0
+        return None if ok else "paymentId and a positive amountCents are required"
+
+    def handle_refund(b: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        payment = next((p for p in state.payments if p["paymentId"] == b["paymentId"]), None)
+        if payment is None:
+            return 404, {"error": "payment_not_found"}
+        refunded = sum(r["amountCents"] for r in state.refunds if r["paymentId"] == b["paymentId"])
+        if refunded + b["amountCents"] > payment["amountCents"]:
+            return 400, {"error": "amount_exceeds_payment"}
+        ref = {"refundId": _id("re"), "paymentId": b["paymentId"], "amountCents": b["amountCents"],
+               "status": "succeeded"}
+        state.refunds.append(ref)
+        return 201, {"refundId": ref["refundId"], "status": "succeeded"}
 
     def validate_email(b: dict[str, Any]) -> str | None:
         ok = all(isinstance(b.get(k), str) for k in ("to", "subject", "text"))
@@ -176,6 +196,7 @@ def create_fake_services(
             return JSONResponse(payload, status, headers=headers)
 
     endpoint("/payments", "payments", validate_payment, handle_payment, require_key=True)
+    endpoint("/refunds", "refunds", validate_refund, handle_refund, require_key=True)
     endpoint("/email/messages", "email", validate_email, handle_email)
     endpoint("/warehouse/shipments", "warehouse", validate_shipment, handle_shipment)
     endpoint("/billing/invoices", "billing", validate_invoice, handle_invoice, require_key=True)

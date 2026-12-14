@@ -8,8 +8,9 @@ Sources:
 
 Outbox statuses are shown in the dashboard's vocabulary: delivered -> done,
 failed -> dead, pending -> running while an attempt is in flight, otherwise pending.
-A cancelled order's payment and the jobs after it are cancelled instead (the payment
-of an order cancelled because it was declined shows as declined in its own dots).
+A job a cancelled order skipped is "cancelled" instead; a declined payment shows as
+declined in the order's dots. Two jobs only some orders have: the declined-card email
+and refunds.
 """
 
 from datetime import datetime, timedelta
@@ -18,7 +19,15 @@ from typing import Any
 from pgbaton import jobs
 from psycopg import AsyncConnection
 
-from checkout.orders import AFTER_PAYMENT, JOB_NAMES, TAKE_PAYMENT, derive_order_status, job_status, jobs_by_order
+from checkout.orders import (
+    ALL_JOBS,
+    REFUND_PAYMENT,
+    SEND_PAYMENT_DECLINED_EMAIL,
+    derive_order_status,
+    job_applies,
+    job_status,
+    jobs_by_order,
+)
 
 WINDOWS: dict[str, tuple[timedelta, timedelta]] = {
     "15m": (timedelta(minutes=15), timedelta(seconds=30)),
@@ -148,24 +157,37 @@ async def _attempts(conn: AsyncConnection, params: dict[str, Any], since: dateti
 
 async def _pipeline(conn: AsyncConnection, params: dict[str, Any]) -> list[dict[str, Any]]:
     by_name = {name: {"type": name, **{s: 0 for s in JOB_STATES}, "attempts": 0, "failureRate": None,
-                      "durationMs": {"p50": None, "p95": None}} for name in JOB_NAMES}
+                      "durationMs": {"p50": None, "p95": None}} for name in ALL_JOBS}
     # A missing message was delivered and later pruned.
     for r in await _rows(conn, """
         SELECT d.name,
-               count(*) FILTER (WHERE skip) AS cancelled,
-               count(*) FILTER (WHERE NOT skip AND (m.id IS NULL OR m.status = 'delivered')) AS done,
-               count(*) FILTER (WHERE NOT skip AND m.status = 'failed') AS dead,
-               count(*) FILTER (WHERE NOT skip AND m.status = 'pending' AND r.message_id IS NOT NULL) AS running,
-               count(*) FILTER (WHERE NOT skip AND m.status = 'pending' AND r.message_id IS NULL) AS pending
+               count(*) FILTER (WHERE applies AND skip) AS cancelled,
+               count(*) FILTER (WHERE applies AND NOT skip AND (m.id IS NULL OR m.status = 'delivered')) AS done,
+               count(*) FILTER (WHERE applies AND NOT skip AND m.status = 'failed') AS dead,
+               count(*) FILTER (WHERE applies AND NOT skip AND m.status = 'pending' AND r.message_id IS NOT NULL)
+                   AS running,
+               count(*) FILTER (WHERE applies AND NOT skip AND m.status = 'pending' AND r.message_id IS NULL)
+                   AS pending
           FROM orders o
          CROSS JOIN unnest(%(names)s::text[]) AS d(name)
           LEFT JOIN pgbaton.outbox m ON m.key = o.public_id AND m.destination = d.name
           LEFT JOIN (SELECT DISTINCT message_id FROM delivery_attempts WHERE finished_at IS NULL) r
                  ON r.message_id = m.id
-         CROSS JOIN LATERAL (SELECT o.cancelled_at IS NOT NULL AND d.name = ANY(%(skippable)s) AS skip) s
+         CROSS JOIN LATERAL (SELECT
+               -- Skipped: a job of a cancelled order whose work isn't on the order.
+               o.cancelled_at IS NOT NULL AND (m.status IS DISTINCT FROM 'failed') AND CASE d.name
+                   WHEN 'take_payment' THEN o.payment_id IS NULL
+                   WHEN 'send_confirmation_email' THEN o.email_message_id IS NULL
+                   WHEN 'notify_warehouse' THEN o.warehouse_shipment_id IS NULL
+                   WHEN 'sync_billing' THEN o.billing_invoice_id IS NULL
+                   ELSE false END AS skip,
+               CASE d.name
+                   WHEN %(declined_email)s THEN o.payment_status = 'declined'
+                   WHEN %(refund)s THEN o.payment_status IN ('refunding', 'refunded')
+                   ELSE true END AS applies) s
          WHERE o.created_at >= %(since)s
          GROUP BY d.name
-    """, {**params, "names": JOB_NAMES, "skippable": [TAKE_PAYMENT, *AFTER_PAYMENT]}):
+    """, {**params, "names": ALL_JOBS, "declined_email": SEND_PAYMENT_DECLINED_EMAIL, "refund": REFUND_PAYMENT}):
         by_name[r["name"]].update({s: r[s] for s in JOB_STATES})
 
     for r in await _rows(conn, """
@@ -177,7 +199,7 @@ async def _pipeline(conn: AsyncConnection, params: dict[str, Any]) -> list[dict[
         if r["destination"] in by_name:
             by_name[r["destination"]].update(attempts=r["attempts"], failureRate=r["failed"] / r["attempts"],
                                              durationMs={"p50": r["p50"], "p95": r["p95"]})
-    return [by_name[name] for name in JOB_NAMES]
+    return [by_name[name] for name in ALL_JOBS]
 
 
 async def _workers(conn: AsyncConnection, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -226,9 +248,7 @@ async def _recent_failures(conn: AsyncConnection, params: dict[str, Any]) -> lis
 
 async def _recent_orders(conn: AsyncConnection) -> list[dict[str, Any]]:
     orders = await _rows(conn, """
-        SELECT public_id, customer_email, total_cents, currency, created_at, completed_at, cancelled_at,
-               cancel_reason, payment_status
-          FROM orders ORDER BY id DESC LIMIT 12
+        SELECT * FROM orders ORDER BY id DESC LIMIT 12
     """)
     messages = await jobs_by_order(conn, [o["public_id"] for o in orders])
     out = []
@@ -240,9 +260,10 @@ async def _recent_orders(conn: AsyncConnection) -> list[dict[str, Any]]:
             "status": derive_order_status(o["cancelled_at"] is not None, o["completed_at"] is not None,
                                           [m["status"] for m in mine.values()]),
             "cancelReason": o["cancel_reason"],
+            "paymentStatus": o["payment_status"],
             "jobs": [{"type": name, "status": _state(o, name, mine.get(name)),
                       "attempts": mine[name]["attempts"] if name in mine else 1}
-                     for name in JOB_NAMES],
+                     for name in ALL_JOBS if job_applies(o, name)],
         })
     return out
 

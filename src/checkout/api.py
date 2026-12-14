@@ -8,7 +8,9 @@
   GET  /admin/stats?window=15m|1h|24h
   GET  /admin/jobs?status=dead          outbox messages
   POST /admin/jobs/{id}/retry           a fresh round of attempts for an order's failed messages
-  POST /admin/orders/{id}/cancel        cancel an unpaid order and release its stock
+  POST /admin/orders/{id}/cancel        cancel an order the warehouse doesn't have yet: release
+                                        its stock, and refund it if it was paid
+  POST /admin/orders/{id}/refund        refund a paid order in full
   POST /admin/scheduled/{name}/run      run a scheduled job on the next check
   POST /admin/products/{sku}/restock    {"quantity": 10}
 
@@ -28,7 +30,15 @@ from fastapi.responses import JSONResponse, Response
 from pgbaton import jobs
 
 from checkout.db import Runtime
-from checkout.orders import CheckoutError, Refused, cancel_order, get_order, place_order, retry_failed_message
+from checkout.orders import (
+    CheckoutError,
+    Refused,
+    cancel_order,
+    get_order,
+    place_order,
+    refund_order,
+    retry_failed_message,
+)
 from checkout.stats import WINDOWS, get_stats
 
 log = logging.getLogger("checkout.api")
@@ -192,6 +202,15 @@ def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
             order = await get_order(conn, order_id)
         log.info("order %s cancelled by an operator; settling message(s) %s", order_id, settled)
         return order or {}
+
+    @app.post("/admin/orders/{order_id}/refund", dependencies=admin)
+    async def refund(order_id: str) -> JSONResponse:
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                await refund_order(conn, order_id)
+            order = await get_order(conn, order_id)
+        log.info("refund requested for order %s", order_id)
+        return JSONResponse(order or {}, 202)
 
     @app.post("/admin/scheduled/{name}/run", dependencies=admin)
     async def run_scheduled(name: str) -> JSONResponse:

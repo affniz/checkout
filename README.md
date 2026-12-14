@@ -14,8 +14,13 @@ transaction. Each message goes to its own destination:
 | `notify_warehouse` | Creates the shipment at the warehouse, once the order is paid. The units then come off stock on hand |
 | `sync_billing` | Creates the invoice in the (fake) billing API, once the order is paid |
 
-A declined card cancels the order and releases its stock. Either the order and all
-five messages are committed, or none of them are. pgbaton's
+Either the order and all five messages are committed, or none of them are. Two more
+jobs come later, queued in the transaction that calls for them:
+
+| Destination | When | What its handler does |
+| --- | --- | --- |
+| `send_payment_declined_email` | The card is declined | Tells the customer the order is cancelled and nothing was charged. The same transaction cancels the order and releases its stock |
+| `refund_payment` | An operator refunds or cancels a paid order | Refunds the payment in full | pgbaton's
 dispatcher then delivers the messages, with retries. The `Idempotency-Key` header on
 `POST /orders` is pgbaton's too, and so are the scheduled jobs that prune old data and
 alert when orders need attention. A dashboard at `/dashboard` shows all of it live.
@@ -98,6 +103,9 @@ Covered:
 - A declined card: the order is cancelled, its stock released, and nothing is confirmed,
   shipped or billed.
 - The payment API down for every attempt, then an operator's retry or cancel.
+- The declined-card email, sent once.
+- Refunds: of a completed order, retried without refunding twice, failing for good and
+  retried by an operator, and from cancelling a paid order.
 - Stock coming off on-hand when the warehouse takes the order.
 - Orders placed before payments existed.
 - Permanent failures, running out of attempts, and operator retries.
@@ -110,7 +118,7 @@ Covered:
 ## Operations dashboard
 
 `/dashboard` refreshes every 2 seconds. It shows:
-- Orders, money taken, and cancellations.
+- Orders, money taken (net of refunds), and cancellations.
 - The outbox backlog and how long the oldest due message has waited.
 - Delivery attempts over time (succeeded, will retry, dead).
 - Per-destination status (including jobs a cancelled order skipped), failure rate and
@@ -131,12 +139,13 @@ Set `ADMIN_TOKEN` to protect `/admin/*`. The dashboard then asks for the token.
 | | |
 | --- | --- |
 | `POST /orders` | `{"customerEmail": "...", "paymentMethod": "pm_card_visa", "items": [{"sku": "MUG-001", "quantity": 2}]}` with an optional `Idempotency-Key` header (1–255 chars). Returns `201` with the order. Repeating the key with the same body returns `200` and the first response, unchanged; `GET /orders/{id}` has the current state. Repeating it with a different body returns `422`. A product that can't cover the order returns `409 insufficient_stock`, and that isn't remembered: the same key works once there's stock. |
-| `GET /orders/{id}` | The order, its stock and payment status, the IDs from the external services, and each message's pgbaton status (`pending`, `delivered` or `failed`; for a cancelled order, `declined` for the payment and `skipped` for the jobs after it). `status` is `processing`, `completed`, `needs_attention` or `cancelled`, with `cancelReason` `payment_declined` or `cancelled_by_operator`. |
+| `GET /orders/{id}` | The order, its stock and payment status, the IDs from the external services, and each message's pgbaton status (`pending`, `delivered` or `failed`; for a cancelled order, `declined` for the payment and `skipped` for the jobs after it). `status` is `processing`, `completed`, `needs_attention` or `cancelled`, with `cancelReason` `payment_declined` or `cancelled_by_operator`. `payment.status` is `pending`, `paid`, `declined`, `failed`, `refunding` or `refunded`. The declined-card email and the refund appear in `jobs` for the orders that have them. |
 | `GET /products` | Products with on-hand, reserved and available counts |
 | `GET /health` | Database reachable |
 | `GET /admin/jobs?status=dead` | Outbox messages (`dead`, `done`, `pending`) |
 | `POST /admin/jobs/{id}/retry` | Give a failed message, and the order's other failed messages, a fresh round of attempts. Returns the ids retried. |
-| `POST /admin/orders/{id}/cancel` | Cancel an order that isn't paid and release its stock. `409 order_paid` for a paid order (there are no refunds), `409 payment_in_progress` while its payment is still being attempted. Returns the order. |
+| `POST /admin/orders/{id}/cancel` | Cancel an order the warehouse hasn't been asked to ship: release its stock and, if it was paid, refund it. `409 with_warehouse` once the warehouse may have it (refund it instead), `409 payment_in_progress` while its payment is still being attempted. Cancelling twice is fine. Returns the order. |
+| `POST /admin/orders/{id}/refund` | Refund a paid order in full, at any stage. The order itself carries on: this gives the money back, nothing else. `409 not_paid` if there's no payment; asking again does nothing. Returns `202` with the order. |
 | `POST /admin/scheduled/{name}/run` | Run a scheduled job on the scheduler's next check |
 | `POST /admin/products/{sku}/restock` | `{"quantity": 10}` |
 
@@ -191,9 +200,16 @@ are retried after that.
 customer is charged once however often the message is delivered. The outcomes:
 - Paid: the payment id is stored, and the email, shipment and invoice go out.
 - Declined (`402`): that's the customer's answer, not a fault. In one transaction the
-  order is cancelled (`cancelReason: payment_declined`) and its stock released. The
-  message counts as delivered, and the jobs still waiting find the order cancelled and
-  do nothing, so nothing is left for an operator.
+  order is cancelled (`cancelReason: payment_declined`), its stock released, and
+  `send_payment_declined_email` queued to tell the customer. The message counts as
+  delivered, and the jobs still waiting find the order cancelled and do nothing, so
+  nothing is left for an operator.
+
+**Refunds.** `refund_payment` refunds the order's payment in full, with the
+`Idempotency-Key` `<order>:refund`, so a retried refund is made once. The order's
+payment goes `paid → refunding → refunded`. A refund that fails for good leaves it
+`refunding` and the order `needs_attention`; retrying it from the dashboard tries again.
+Money taken on the dashboard is net of refunds.
 
 The fake provider declines `pm_card_declined` and `pm_card_insufficient_funds`, and
 takes any other payment method.
@@ -206,10 +222,14 @@ takes any other payment method.
 - When an order is cancelled, its held units are released, and quantities that were
   never reserved stop counting as promised.
 
-An operator can cancel an order that isn't paid, say one whose payment failed for good,
-with `POST /admin/orders/{id}/cancel`. A paid order can't be cancelled, because nothing
-refunds the payment. A payment still being attempted can't be either: it might be
-charging the card at that moment.
+An operator can cancel an order with `POST /admin/orders/{id}/cancel` until the
+warehouse is asked to ship it. That releases its stock and, if it was paid, refunds it.
+- Before calling the warehouse, `notify_warehouse` records that it's about to, under the
+  order's row lock. So a cancel either comes first, and the warehouse is never asked, or
+  sees the record and is refused: the warehouse may have the goods, so the order can
+  only be refunded.
+- A payment still being attempted can't be cancelled either: it might be charging the
+  card at that moment.
 
 Locks are taken in one order everywhere (an order's outbox messages, then the order,
 then its products in id order), so cancels, retries and handlers can't deadlock.
@@ -236,9 +256,10 @@ dashboard's chart, failure rates and run times:
 
 **Order status** is read from the order itself, so pruning delivered messages doesn't
 lose it:
+- Any failed message, say a refund that failed for good → `needs_attention`.
 - Cancelled → `cancelled`.
-- Paid and shipped, with the email and invoice recorded → `completed`.
-- Otherwise, any failed message → `needs_attention`.
+- Paid and shipped, with the email and invoice recorded → `completed` (a refunded order
+  too: refunding gives the money back, and the goods have still shipped).
 - Otherwise → `processing`.
 
 **Scheduled jobs** run on pgbaton's `Scheduler` in every worker. Each run happens once
@@ -274,16 +295,21 @@ Settings can also go in a `.env` file.
 
 ## Known limits and trade-offs
 
-- **The later jobs poll for the step before them.** In the normal case it runs
-  alongside them and the wait is short. If the payment is being retried, the jobs
-  after it use up attempts waiting, and those waits show as failed attempts on the
-  dashboard.
-- **No refunds, and no customer-facing cancel.** Only an unpaid order can be cancelled,
-  and only by an operator.
+- **The later jobs poll for the step before them, and waiting costs an attempt.** In
+  the normal case the step before runs alongside them and the wait is short. If the
+  payment is being retried, the jobs after it use up attempts waiting, which show as
+  failed attempts on the dashboard. With a short retry policy and a flaky service, a
+  job can run out of attempts this way and need an operator's retry. pgbaton has no way
+  to postpone a message without counting an attempt.
+- **Refunds are full and operator-only.** There's no partial refund, and no
+  customer-facing cancel or refund.
+- **Cancelling doesn't recall what already went out.** A paid order can be cancelled
+  before the warehouse has it, but if its confirmation email or invoice was sent in
+  that window, nothing retracts them: there's no cancellation email or credit note.
 - **Payment is taken after checkout, not during it.** `POST /orders` returns `201`
   before the card is charged. A client learns about a decline by reading the order
-  (`GET /orders/{id}`), and no email tells the customer. The payment is taken in
-  full, not authorised and then captured at shipping.
+  (`GET /orders/{id}`), and the customer from the declined-card email. The payment is
+  taken in full, not authorised and then captured at shipping.
 - **Stock leaves on-hand when the warehouse accepts the shipment**, not when it's
   picked or shipped. Nothing models returns.
 - **Local writes are idempotent, not exactly-once.** A handler's database work and
@@ -292,6 +318,6 @@ Settings can also go in a `.env` file.
   dashboard and the alert look up by order.
 - **The external services are fakes.** `services.py` is the only place to change for
   real ones, as long as they accept an idempotency key and report a decline as `402`.
-- **Upgrading an existing database:** `checkout migrate` adds the payment columns.
-  Orders placed before payments are marked `not_required` and complete without one,
-  and the units of orders the warehouse already has come off stock on hand.
+- **Upgrading an existing database:** `checkout migrate` adds the payment and refund
+  columns. Orders placed before payments are marked `not_required` and complete without
+  one, and the units of orders the warehouse already has come off stock on hand.

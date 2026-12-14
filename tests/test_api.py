@@ -66,7 +66,8 @@ async def test_stats_after_a_run(api, runtime, run_until_idle):
     assert stats["attempts"]["totals"] == {"succeeded": 5, "retry": 0, "dead": 0}
     assert stats["backlog"]["total"] == 0
     assert {p["type"]: p["done"] for p in stats["pipeline"]} == {
-        "reserve_stock": 1, "take_payment": 1, "send_confirmation_email": 1, "notify_warehouse": 1, "sync_billing": 1}
+        "reserve_stock": 1, "take_payment": 1, "send_confirmation_email": 1, "notify_warehouse": 1, "sync_billing": 1,
+        "send_payment_declined_email": 0, "refund_payment": 0}
     assert len(stats["workers"]) == 1 and stats["workers"][0]["attempts"] == 5
     assert stats["recentOrders"][0]["status"] == "completed"
     assert stats["deadJobs"] == [] and stats["deadJobsTotal"] == 0

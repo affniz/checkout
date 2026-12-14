@@ -61,8 +61,8 @@ async def test_an_order_runs_to_completion(runtime, fake, run_until_idle):
 
     assert len(fake.payments) == len(fake.emails) == len(fake.shipments) == len(fake.invoices) == 1
     assert fake.payments[0]["amountCents"] == 4900 and fake.payments[0]["orderRef"] == order["id"]
-    assert done["payment"] == {"status": "paid", "method": "pm_card_visa",
-                               "paymentId": fake.payments[0]["paymentId"], "error": None}
+    assert done["payment"] == {"status": "paid", "method": "pm_card_visa", "paymentId": fake.payments[0]["paymentId"],
+                               "error": None, "refundId": None, "refundedAt": None}
     assert fake.emails[0]["to"] == "buyer@example.com"
     assert fake.invoices[0]["totalCents"] == 4900
     # The warehouse has the units now: they're off stock on hand, and no longer reserved.

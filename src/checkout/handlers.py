@@ -10,15 +10,17 @@ with no transaction open, and records each outcome as soon as its send finishes:
 
 The jobs run in order without pgbaton knowing about it: take_payment waits for the
 stock to be reserved, and the email, warehouse and billing jobs wait for the payment.
-A declined payment cancels the order and releases its stock; the jobs still waiting
-then find the order cancelled and return without doing anything.
+A declined payment cancels the order, releases its stock and queues an email telling
+the customer; the jobs still waiting then find the order cancelled and return without
+doing anything. A refund is its own job, queued when an operator refunds or cancels a
+paid order.
 
 Delivery is at least once (the outcome is recorded after the handler returns), so every
 handler is idempotent:
   - stock reservation is guarded by the order's stock_status under a row lock, and by
     the stock_reservations primary key;
   - external calls send an Idempotency-Key derived from the order, so a payment is
-    taken once however often it's retried;
+    taken, and refunded, once however often it's retried;
   - ids returned by providers are stored with plain idempotent UPDATEs.
 """
 
@@ -28,6 +30,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import pgbaton
 from pgbaton import Attempt, Dispatcher, Message, PermanentFailure, RetryPolicy
 from pgbaton.outbox import AttemptHook
 from psycopg import AsyncConnection
@@ -35,8 +38,10 @@ from psycopg_pool import AsyncConnectionPool
 
 from checkout.orders import (
     NOTIFY_WAREHOUSE,
+    REFUND_PAYMENT,
     RESERVE_STOCK,
     SEND_CONFIRMATION_EMAIL,
+    SEND_PAYMENT_DECLINED_EMAIL,
     SYNC_BILLING,
     TAKE_PAYMENT,
     release_stock,
@@ -118,6 +123,8 @@ def build_dispatcher(
         if (paid := await wait_for_payment(pool, message.payload["order_id"], reservation_wait_seconds)) is None:
             return
         order, items = paid
+        if not await hand_to_warehouse(pool, order["id"]):
+            return  # cancelled just now
         result = await services.create_shipment(
             {"orderRef": order["public_id"],
              "items": [{"sku": i["sku"], "quantity": i["quantity"]} for i in items]},
@@ -144,12 +151,53 @@ def build_dispatcher(
         )
         await _store(pool, order["id"], "billing_invoice_id", result["invoiceId"])
 
+    async def send_payment_declined_email(message: Message) -> None:
+        order = await _read_order(pool, message.payload["order_id"])
+        result = await services.send_email(
+            {
+                "to": order["customer_email"],
+                "subject": f"Payment declined for order {order['public_id']}",
+                "text": "\n".join([
+                    "We couldn't take payment for your order, so it has been cancelled.",
+                    "Nothing was charged.", "",
+                    f"Order reference: {order['public_id']}",
+                    f"Total: {money(order['total_cents'])}", "",
+                    "Your bank or card issuer can tell you why the payment was declined.",
+                    "You're welcome to place the order again with another payment method.",
+                ]),
+            },
+            key=f"{order['public_id']}:payment-declined-email",
+        )
+        async with pool.connection() as conn:
+            await conn.execute("UPDATE orders SET decline_email_id = %s WHERE id = %s",
+                               (result["messageId"], order["id"]))
+
+    async def refund_payment(message: Message) -> None:
+        order = await _read_order(pool, message.payload["order_id"])
+        if order["payment_status"] == "refunded":
+            return  # an earlier delivery already refunded it
+        if order["payment_status"] != "refunding" or not order["payment_id"]:
+            raise PermanentFailure(f"order {order['public_id']} has no refund to make ({order['payment_status']})")
+        result = await services.refund_payment(
+            {"paymentId": order["payment_id"], "amountCents": order["total_cents"], "currency": order["currency"]},
+            key=f"{order['public_id']}:refund",
+        )
+        async with pool.connection() as conn:
+            await conn.execute(
+                "UPDATE orders SET payment_status = 'refunded', refund_id = %s, refunded_at = now(), updated_at = now()"
+                " WHERE id = %s AND payment_status = 'refunding'",
+                (result["refundId"], order["id"]),
+            )
+        log.info("order %s refunded (%s)", order["public_id"], result["refundId"])
+
     for name, fn in [
         (RESERVE_STOCK, reserve_stock),
         (TAKE_PAYMENT, take_payment),
         (SEND_CONFIRMATION_EMAIL, send_confirmation_email),
         (NOTIFY_WAREHOUSE, notify_warehouse),
         (SYNC_BILLING, sync_billing),
+        (SEND_PAYMENT_DECLINED_EMAIL, send_payment_declined_email),
+        (REFUND_PAYMENT, refund_payment),
     ]:
         dispatcher.add_handler(name, mark_started(fn, pool, worker_id=worker_id))
     return dispatcher
@@ -304,9 +352,10 @@ async def wait_for_payment(
         order = await _read_order(pool, order_id)
         if order["cancelled_at"] is not None:
             return None
-        # Orders placed before payments existed need only their stock.
+        # Orders placed before payments existed need only their stock. A refund doesn't
+        # stop an order: the payment was taken.
         legacy = order["payment_status"] == "not_required" and order["stock_status"] in ("reserved", "shipped")
-        if order["payment_status"] == "paid" or legacy:
+        if order["payment_status"] in ("paid", "refunding", "refunded") or legacy:
             async with pool.connection() as conn:
                 cur = await conn.execute(
                     "SELECT sku, name, quantity, unit_price_cents FROM order_items WHERE order_id = %s ORDER BY sku",
@@ -331,8 +380,24 @@ async def _read_order(pool: AsyncConnectionPool, order_id: str) -> dict[str, Any
     return order
 
 
+async def hand_to_warehouse(pool: AsyncConnectionPool, order_pk: int) -> bool:
+    """Record that the warehouse is about to be asked for the order's shipment, unless
+    the order was cancelled. Under the order's row lock, so a cancel either comes first
+    (and this returns False) or sees this and is refused: the warehouse may have it."""
+    async with pool.connection() as conn, conn.transaction():
+        cur = await conn.execute(
+            "SELECT cancelled_at FROM orders WHERE id = %s FOR UPDATE", (order_pk,))
+        if (await cur.fetchone())["cancelled_at"] is not None:
+            return False
+        await conn.execute(
+            "UPDATE orders SET warehouse_requested_at = coalesce(warehouse_requested_at, now()) WHERE id = %s",
+            (order_pk,))
+    return True
+
+
 async def decline_payment(pool: AsyncConnectionPool, order_id: str, reason: str) -> None:
-    """Record a declined payment: cancel the order and release its stock, together."""
+    """Record a declined payment: cancel the order, release its stock, and queue the
+    email that tells the customer, all in one transaction."""
     async with pool.connection() as conn, conn.transaction():
         cur = await conn.execute("SELECT * FROM orders WHERE public_id = %s FOR UPDATE", (order_id,))
         order = await cur.fetchone()
@@ -344,6 +409,8 @@ async def decline_payment(pool: AsyncConnectionPool, order_id: str, reason: str)
             (reason, order["id"]),
         )
         await release_stock(conn, order)
+        await pgbaton.aemit(conn, "order.payment_declined", {"order_id": order_id},
+                            destination=SEND_PAYMENT_DECLINED_EMAIL, key=order_id)
 
 
 async def _store(pool: AsyncConnectionPool, order_pk: int, column: str, value: str, *, ship: bool = False) -> None:
@@ -368,7 +435,7 @@ async def _store(pool: AsyncConnectionPool, order_pk: int, column: str, value: s
         await conn.execute(f"UPDATE orders SET {column} = %s, updated_at = now() WHERE id = %s", (value, order_pk))
         await conn.execute(
             "UPDATE orders SET completed_at = now() WHERE id = %s AND completed_at IS NULL"
-            " AND stock_status = 'shipped' AND payment_status IN ('paid', 'not_required')"
+            " AND stock_status = 'shipped' AND payment_status IN ('paid', 'refunding', 'refunded', 'not_required')"
             " AND email_message_id IS NOT NULL AND warehouse_shipment_id IS NOT NULL"
             " AND billing_invoice_id IS NOT NULL",
             (order_pk,),

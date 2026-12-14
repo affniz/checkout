@@ -1,8 +1,9 @@
-"""Taking payment, and releasing stock: a declined card cancels the order and gives
-its stock back, an unpaid order can be cancelled by an operator, and a paid one ships."""
+"""Taking payment, and releasing stock: a declined card cancels the order, gives its
+stock back and tells the customer; an operator can cancel an order the warehouse
+doesn't have yet, and refund a paid one; a paid order ships."""
 
-from checkout.orders import place_order
-from conftest import order_body, query, scalar
+from checkout.orders import AFTER_PAYMENT, place_order
+from conftest import order_body, outbox_idle, query, running_workers, scalar, wait_until
 from test_worker import attempt_outcomes, jobs_by_type, read_order, retry, stock
 
 
@@ -21,11 +22,21 @@ async def test_a_declined_card_cancels_the_order_and_releases_its_stock(runtime,
     assert cancelled["payment"]["error"].startswith("insufficient_funds:")
     assert {j["type"]: j["status"] for j in cancelled["jobs"]} == {
         "reserve_stock": "delivered", "take_payment": "declined", "send_confirmation_email": "skipped",
-        "notify_warehouse": "skipped", "sync_billing": "skipped"}
+        "notify_warehouse": "skipped", "sync_billing": "skipped", "send_payment_declined_email": "delivered"}
     # No money taken, nothing confirmed, shipped or billed, and nothing for an operator to do.
-    assert fake.payments == fake.emails == fake.shipments == fake.invoices == []
+    assert fake.payments == fake.shipments == fake.invoices == []
+
+    # The customer is told, once.
+    assert len(fake.emails) == 1
+    email = fake.emails[0]
+    assert email["to"] == "buyer@example.com"
+    assert email["subject"] == f"Payment declined for order {order['id']}"
+    assert "Nothing was charged" in email["text"] and "$24.00" in email["text"]
+    assert cancelled["emailMessageId"] is None
     assert await failed_messages(runtime) == 0
     assert await attempt_outcomes(runtime, cancelled["jobs"][1]["id"]) == ["succeeded"]  # one call, no retries
+    assert await scalar(runtime, "SELECT decline_email_id FROM orders WHERE public_id = %s",
+                        (order["id"],)) == email["messageId"]
 
     # The stock is back: all 50 mugs can be sold again.
     assert cancelled["stock"]["status"] == "released"
@@ -111,7 +122,7 @@ async def test_cancel_rules(runtime, api, run_until_idle):
 
     await run_until_idle()
     res = await api.post(f"/admin/orders/{charging['id']}/cancel")
-    assert res.status_code == 409 and res.json()["error"]["code"] == "order_paid"
+    assert res.status_code == 409 and res.json()["error"]["code"] == "with_warehouse"
     assert (await read_order(runtime, charging["id"]))["status"] == "completed"
 
     assert (await api.post("/admin/orders/ord_nope/cancel")).status_code == 404
@@ -159,7 +170,122 @@ async def test_stats_count_cancelled_orders(api, runtime, run_until_idle):
     assert by_type["reserve_stock"]["done"] == 2
     declined = next(o for o in stats["recentOrders"] if o["status"] == "cancelled")
     assert declined["cancelReason"] == "payment_declined"
-    assert [j["status"] for j in declined["jobs"]] == ["done", "declined", "cancelled", "cancelled", "cancelled"]
+    assert [j["status"] for j in declined["jobs"]] == ["done", "declined", "cancelled", "cancelled", "cancelled",
+                                                       "done"]
+    assert by_type["send_payment_declined_email"]["done"] == 1 and by_type["refund_payment"]["done"] == 0
     assert stats["deadJobsTotal"] == 0
     rows = await query(runtime, "SELECT DISTINCT outcome FROM delivery_attempts")
     assert {r["outcome"] for r in rows} == {"succeeded"}
+
+
+# ---------------------------------------------------------------- refunds
+
+
+async def refund(api, order_id, status=202):
+    res = await api.post(f"/admin/orders/{order_id}/refund")
+    assert res.status_code == status, res.text
+    return res.json()
+
+
+async def test_refund_a_completed_order(runtime, fake, api, run_until_idle):
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 2), ("TEE-001", 1)))
+    await run_until_idle()
+    assert await stock(runtime, "MUG-001") == (48, 0)
+
+    requested = await refund(api, order["id"])
+    assert requested["payment"]["status"] == "refunding"
+    assert requested["jobs"][-1]["type"] == "refund_payment" and requested["jobs"][-1]["status"] == "pending"
+    await refund(api, order["id"])  # asking again changes nothing
+    assert await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox WHERE destination = 'refund_payment'") == 1
+    await run_until_idle()
+
+    refunded = await read_order(runtime, order["id"])
+    assert refunded["payment"]["status"] == "refunded" and refunded["payment"]["refundedAt"]
+    assert fake.refunds == [{"refundId": refunded["payment"]["refundId"], "paymentId": fake.payments[0]["paymentId"],
+                             "amountCents": 4900, "status": "succeeded"}]
+    # Money back only: the order is still done, and the goods stay shipped.
+    assert refunded["status"] == "completed"
+    assert await stock(runtime, "MUG-001") == (48, 0)
+
+    stats = (await api.get("/admin/stats")).json()
+    assert stats["orders"]["revenueCents"] == 0
+    assert stats["recentOrders"][0]["paymentStatus"] == "refunded"
+    assert stats["recentOrders"][0]["jobs"][-1] == {"type": "refund_payment", "status": "done", "attempts": 1}
+
+
+async def test_a_refund_is_made_once_however_often_it_is_retried(runtime, fake, api, run_until_idle):
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
+    await run_until_idle()
+    fake.inject_fault("refunds", "error_after")  # refunded, then 500
+    fake.inject_fault("refunds", "timeout")
+    await refund(api, order["id"])
+    await run_until_idle()
+
+    job = (await jobs_by_type(runtime, order["id"]))["refund_payment"]
+    assert await attempt_outcomes(runtime, job["id"]) == ["retry", "retry", "succeeded"]
+    assert len(fake.refunds) == 1
+    assert (await read_order(runtime, order["id"]))["payment"]["status"] == "refunded"
+
+
+async def test_a_failed_refund_needs_attention(runtime, fake, api, run_until_idle):
+    order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
+    await run_until_idle()
+    fake.inject_fault("refunds", "error_before", count=3)
+    await refund(api, order["id"])
+    await run_until_idle()
+
+    stuck = await read_order(runtime, order["id"])
+    assert stuck["status"] == "needs_attention" and stuck["payment"]["status"] == "refunding"
+    job = (await jobs_by_type(runtime, order["id"]))["refund_payment"]
+    assert job["status"] == "failed" and fake.refunds == []
+
+    await retry(api, job["id"])
+    await run_until_idle()
+    done = await read_order(runtime, order["id"])
+    assert done["status"] == "completed" and done["payment"]["status"] == "refunded"
+    assert len(fake.refunds) == 1
+
+
+async def test_refund_rules(runtime, api, run_until_idle):
+    unpaid, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
+    res = await api.post(f"/admin/orders/{unpaid['id']}/refund")
+    assert res.status_code == 409 and res.json()["error"]["code"] == "not_paid"
+    declined, _ = await place_order(runtime.pool, order_body(("MUG-001", 1), payment_method="pm_card_declined"))
+    await run_until_idle()
+    res = await api.post(f"/admin/orders/{declined['id']}/refund")
+    assert res.status_code == 409 and res.json()["error"]["code"] == "not_paid"
+    assert (await api.post("/admin/orders/ord_nope/refund")).status_code == 404
+
+
+async def test_cancelling_a_paid_order_refunds_it(runtime, fake, api, services_http):
+    # Paid, but the warehouse hasn't been asked yet: hold back the jobs after payment.
+    order, _ = await place_order(runtime.pool, order_body(("POSTER-001", 2)))
+    hold = "UPDATE pgbaton.outbox SET next_attempt_at = now() + %s::interval WHERE key = %s AND destination = ANY(%s)"
+    async with runtime.pool.connection() as conn:
+        await conn.execute(hold, ("1 hour", order["id"], AFTER_PAYMENT))
+
+    async def paid():
+        return (await read_order(runtime, order["id"]))["payment"]["status"] == "paid"
+
+    async with running_workers(runtime, services_http):
+        await wait_until(paid)
+        assert await stock(runtime, "POSTER-001") == (5, 2)
+
+        res = await api.post(f"/admin/orders/{order['id']}/cancel")
+        assert res.status_code == 200, res.text
+        cancelled = res.json()
+        assert cancelled["status"] == "cancelled" and cancelled["payment"]["status"] == "refunding"
+        assert await stock(runtime, "POSTER-001") == (5, 0)
+
+        async with runtime.pool.connection() as conn:  # let the held jobs run: they find it cancelled
+            await conn.execute(hold, ("0 seconds", order["id"], AFTER_PAYMENT))
+        await wait_until(lambda: outbox_idle(runtime))
+
+    done = await read_order(runtime, order["id"])
+    assert done["status"] == "cancelled" and done["payment"]["status"] == "refunded"
+    assert {j["type"]: j["status"] for j in done["jobs"]} == {
+        "reserve_stock": "delivered", "take_payment": "delivered", "send_confirmation_email": "skipped",
+        "notify_warehouse": "skipped", "sync_billing": "skipped", "refund_payment": "delivered"}
+    assert len(fake.payments) == len(fake.refunds) == 1 and fake.refunds[0]["amountCents"] == 1800
+    assert fake.emails == fake.shipments == fake.invoices == []
+    assert await stock(runtime, "POSTER-001") == (5, 0)

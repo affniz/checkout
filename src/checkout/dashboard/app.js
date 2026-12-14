@@ -11,6 +11,8 @@ const JOB_LABELS = {
   send_confirmation_email: 'Confirmation email',
   notify_warehouse: 'Notify warehouse',
   sync_billing: 'Sync billing',
+  send_payment_declined_email: 'Declined-card email',
+  refund_payment: 'Refund payment',
 };
 // Job states. Done/dead are good/bad (status colors); in-progress states use an ordinal blue ramp.
 // Key order = segment order in the status bars: green and red are never adjacent
@@ -459,12 +461,20 @@ function renderOrders(d) {
         el('td', { class: 'mono' }, o.id),
         el('td', {}, o.customerEmail),
         el('td', { class: 'num' }, fmtMoney(o.totalCents, o.currency)),
-        el('td', {}, statusLabel(ORDER_STATUSES[o.status], o.status === 'cancelled' ? CANCEL_REASONS[o.cancelReason] ?? 'Cancelled' : undefined)),
+        el('td', {}, orderStatus(o)),
         el('td', {}, jobDots(o.jobs)),
         el('td', {}, fmtAgo(o.createdAt, now)),
       ))),
     ),
   );
+}
+
+function orderStatus(o) {
+  const def = ORDER_STATUSES[o.status];
+  let text = o.status === 'cancelled' ? CANCEL_REASONS[o.cancelReason] ?? def.label : def.label;
+  if (o.paymentStatus === 'refunded') text += ' · refunded';
+  if (o.paymentStatus === 'refunding') text += ' · refunding';
+  return statusLabel(def, text);
 }
 
 function jobDots(jobs) {
