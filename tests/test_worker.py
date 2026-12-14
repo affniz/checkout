@@ -3,7 +3,13 @@
 import pytest
 from pgbaton import PermanentFailure
 
-from checkout.handlers import WaitingForReservation, reserve_stock_for_order, wait_for_reservation
+from checkout.handlers import (
+    WaitingForPayment,
+    WaitingForReservation,
+    reserve_stock_for_order,
+    wait_for_payment,
+    wait_for_reservation,
+)
 from checkout.orders import get_order, place_order
 from conftest import order_body, outbox_idle, query, running_workers, scalar, wait_until
 
@@ -19,6 +25,11 @@ async def jobs_by_type(runtime, order_id):
 
 async def reserved(runtime, sku):
     return await scalar(runtime, "SELECT stock_reserved FROM products WHERE sku = %s", (sku,))
+
+
+async def stock(runtime, sku):
+    row = (await query(runtime, "SELECT stock_on_hand, stock_reserved FROM products WHERE sku = %s", (sku,)))[0]
+    return row["stock_on_hand"], row["stock_reserved"]
 
 
 async def set_stock(runtime, sku, on_hand):
@@ -44,16 +55,22 @@ async def test_an_order_runs_to_completion(runtime, fake, run_until_idle):
 
     done = await read_order(runtime, order["id"])
     assert done["status"] == "completed" and done["completedAt"]
-    assert done["stock"]["status"] == "reserved"
     assert {j["status"] for j in done["jobs"]} == {"delivered"}
     assert {j["attempts"] for j in done["jobs"]} == {1}
     assert done["emailMessageId"] and done["warehouseShipmentId"] and done["billingInvoiceId"]
 
-    assert len(fake.emails) == len(fake.shipments) == len(fake.invoices) == 1
+    assert len(fake.payments) == len(fake.emails) == len(fake.shipments) == len(fake.invoices) == 1
+    assert fake.payments[0]["amountCents"] == 4900 and fake.payments[0]["orderRef"] == order["id"]
+    assert done["payment"] == {"status": "paid", "method": "pm_card_visa",
+                               "paymentId": fake.payments[0]["paymentId"], "error": None}
     assert fake.emails[0]["to"] == "buyer@example.com"
     assert fake.invoices[0]["totalCents"] == 4900
-    assert await reserved(runtime, "MUG-001") == 2
-    assert await scalar(runtime, "SELECT count(*) FROM delivery_attempts WHERE outcome = 'succeeded'") == 4
+    # The warehouse has the units now: they're off stock on hand, and no longer reserved.
+    assert done["stock"]["status"] == "shipped"
+    assert await stock(runtime, "MUG-001") == (48, 0)
+    assert await stock(runtime, "TEE-001") == (19, 0)
+    assert await scalar(runtime, "SELECT count(*) FROM stock_reservations") == 0
+    assert await scalar(runtime, "SELECT count(*) FROM delivery_attempts WHERE outcome = 'succeeded'") == 5
     assert await scalar(runtime, "SELECT count(*) FROM workers") == 1
 
 
@@ -138,23 +155,20 @@ async def test_stock_gone_at_reservation_time_stops_the_order(runtime, fake, api
     assert failed["stock"]["status"] == "failed" and "LAMP-001" in failed["stock"]["error"]
     assert {j["status"] for j in failed["jobs"]} == {"failed"}
     assert {j["attempts"] for j in failed["jobs"]} == {1}  # no pointless retries
-    # Nothing was confirmed, shipped or billed for stock we don't have.
-    assert fake.emails == fake.shipments == fake.invoices == []
+    # Nothing was charged, confirmed, shipped or billed for stock we don't have.
+    assert fake.payments == fake.emails == fake.shipments == fake.invoices == []
 
     res = await api.post("/admin/products/LAMP-001/restock", json={"quantity": 1})
     assert res.json() == {"sku": "LAMP-001", "stockOnHand": 1, "stockReserved": 0}
-    jobs = {j["type"]: j["id"] for j in failed["jobs"]}
-    # Retrying the email retries the reservation it depends on, too.
-    assert sorted(await retry(api, jobs["send_confirmation_email"])) == sorted(
-        [jobs["send_confirmation_email"], jobs["reserve_stock"]])
+    # Retrying any of the order's messages retries all of them, the reservation too.
+    assert sorted(await retry(api, failed["jobs"][2]["id"])) == sorted(j["id"] for j in failed["jobs"])
     assert (await read_order(runtime, order["id"]))["stock"]["status"] == "pending"
-    await retry(api, jobs["notify_warehouse"])
-    await retry(api, jobs["sync_billing"])
     await run_until_idle()
 
     done = await read_order(runtime, order["id"])
-    assert done["status"] == "completed" and done["stock"]["status"] == "reserved"
-    assert len(fake.emails) == len(fake.shipments) == len(fake.invoices) == 1
+    assert done["status"] == "completed" and done["stock"]["status"] == "shipped"
+    assert len(fake.payments) == len(fake.emails) == len(fake.shipments) == len(fake.invoices) == 1
+    assert await stock(runtime, "LAMP-001") == (0, 0)
 
 
 async def test_retry_rules(api, runtime):
@@ -182,13 +196,18 @@ async def test_reservation_is_idempotent(runtime):
     assert await reserved(runtime, "MUG-001") == 3
 
 
-async def test_dependent_deliveries_wait_for_the_reservation(runtime):
+async def test_jobs_wait_for_the_reservation_and_the_payment(runtime):
     order, _ = await place_order(runtime.pool, order_body(("MUG-001", 1)))
     with pytest.raises(WaitingForReservation):  # not reserved yet: retried later
         await wait_for_reservation(runtime.pool, order["id"], 0.2)
-
     await reserve_stock_for_order(runtime.pool, order["id"])
-    found, items = await wait_for_reservation(runtime.pool, order["id"], 0.2)
+    assert (await wait_for_reservation(runtime.pool, order["id"], 0.2))["public_id"] == order["id"]
+
+    with pytest.raises(WaitingForPayment):  # reserved, not paid yet
+        await wait_for_payment(runtime.pool, order["id"], 0.2)
+    async with runtime.pool.connection() as conn:
+        await conn.execute("UPDATE orders SET payment_status = 'paid' WHERE public_id = %s", (order["id"],))
+    found, items = await wait_for_payment(runtime.pool, order["id"], 0.2)
     assert found["public_id"] == order["id"] and [i["sku"] for i in items] == ["MUG-001"]
 
     other, _ = await place_order(runtime.pool, order_body(("POSTER-001", 5)))
@@ -197,6 +216,8 @@ async def test_dependent_deliveries_wait_for_the_reservation(runtime):
         await reserve_stock_for_order(runtime.pool, other["id"])
     with pytest.raises(PermanentFailure, match="stock was not reserved"):
         await wait_for_reservation(runtime.pool, other["id"], 0.2)
+    with pytest.raises(PermanentFailure, match="stock was not reserved"):
+        await wait_for_payment(runtime.pool, other["id"], 0.2)
 
 
 async def test_an_attempt_left_by_a_dead_worker_is_closed(runtime, run_until_idle):
@@ -220,12 +241,12 @@ async def test_two_workers_never_deliver_a_message_twice(runtime, fake, services
         worker_ids = {w.id for w in workers}
 
     per_message = await query(runtime, "SELECT message_id, count(*) AS n FROM delivery_attempts GROUP BY message_id")
-    assert len(per_message) == 12 * 4
+    assert len(per_message) == 12 * 5
     assert {r["n"] for r in per_message} == {1}
     used = {r["worker_id"] for r in await query(runtime, "SELECT DISTINCT worker_id FROM delivery_attempts")}
     assert used <= worker_ids
     assert {e["to"] for e in fake.emails} == {f"b{i}@example.com" for i in range(12)}
-    assert len(fake.emails) == 12
+    assert len(fake.emails) == len(fake.payments) == 12
     for o in orders:
         assert (await read_order(runtime, o["id"]))["status"] == "completed"
-    assert await reserved(runtime, "MUG-001") == 12
+    assert await stock(runtime, "MUG-001") == (50 - 12, 0)

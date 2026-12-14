@@ -1,4 +1,4 @@
-"""Stand-ins for the email provider, warehouse API and billing API.
+"""Stand-ins for the payment provider, email provider, warehouse API and billing API.
 
 Like real providers they honour Idempotency-Key headers: the same key with the
 same body replays the original response. Failures can be injected randomly
@@ -8,6 +8,11 @@ same body replays the original response. Failures can be injected randomly
   error_after   the work IS done, then 500 (a retry must not duplicate it)
   timeout       the work IS done, then the response hangs
   reject        400, a permanent failure (queued faults only)
+
+Payments are declined (402) for these test payment methods, and taken for any other:
+
+  pm_card_declined            generic_decline
+  pm_card_insufficient_funds  insufficient_funds
 
 GET /_state shows everything received; POST /_reset clears it.
 """
@@ -24,7 +29,8 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-SERVICES = ("email", "warehouse", "billing")
+SERVICES = ("payments", "email", "warehouse", "billing")
+DECLINES = {"pm_card_declined": "generic_decline", "pm_card_insufficient_funds": "insufficient_funds"}
 MODES = ("error_before", "error_after", "timeout", "reject")
 
 
@@ -38,6 +44,7 @@ class FakeState:
     latency_ms: int = 0
     hang_seconds: float = 30.0
     rng: random.Random = field(default_factory=random.Random)
+    payments: list[dict[str, Any]] = field(default_factory=list)
     emails: list[dict[str, Any]] = field(default_factory=list)
     shipments: list[dict[str, Any]] = field(default_factory=list)
     invoices: list[dict[str, Any]] = field(default_factory=list)
@@ -60,12 +67,12 @@ class FakeState:
         return None
 
     def reset(self) -> None:
-        for items in (self.emails, self.shipments, self.invoices, self.requests, self.faults):
+        for items in (self.payments, self.emails, self.shipments, self.invoices, self.requests, self.faults):
             items.clear()
         self.idempotency.clear()
 
     def snapshot(self) -> dict[str, Any]:
-        return {"emails": self.emails, "shipments": self.shipments, "invoices": self.invoices,
+        return {"payments": self.payments, "emails": self.emails, "shipments": self.shipments, "invoices": self.invoices,
                 "requests": self.requests, "queuedFaults": len(self.faults)}
 
 
@@ -74,8 +81,23 @@ def create_fake_services(
 ) -> FastAPI:
     state = FakeState(failure_rate=failure_rate, latency_ms=latency_ms, hang_seconds=hang_seconds,
                       rng=random.Random(seed))
-    app = FastAPI(title="Fake email / warehouse / billing", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Fake payments / email / warehouse / billing", docs_url=None, redoc_url=None)
     app.state.fake = state
+
+    def validate_payment(b: dict[str, Any]) -> str | None:
+        amount = b.get("amountCents")
+        ok = (isinstance(b.get("orderRef"), str) and isinstance(b.get("paymentMethod"), str)
+              and isinstance(b.get("currency"), str) and isinstance(amount, int) and amount >= 0)
+        return None if ok else "orderRef, amountCents, currency and paymentMethod are required"
+
+    def handle_payment(b: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if decline := DECLINES.get(b["paymentMethod"]):
+            return 402, {"error": "card_declined", "declineCode": decline,
+                         "message": f"The card was declined ({decline.replace('_', ' ')})"}
+        pay = {"paymentId": _id("pay"), "orderRef": b["orderRef"], "amountCents": b["amountCents"],
+               "currency": b["currency"], "status": "succeeded"}
+        state.payments.append(pay)
+        return 201, {"paymentId": pay["paymentId"], "status": "succeeded"}
 
     def validate_email(b: dict[str, Any]) -> str | None:
         ok = all(isinstance(b.get(k), str) for k in ("to", "subject", "text"))
@@ -153,6 +175,7 @@ def create_fake_services(
                 return JSONResponse({"error": "gateway_timeout"}, 504)
             return JSONResponse(payload, status, headers=headers)
 
+    endpoint("/payments", "payments", validate_payment, handle_payment, require_key=True)
     endpoint("/email/messages", "email", validate_email, handle_email)
     endpoint("/warehouse/shipments", "warehouse", validate_shipment, handle_shipment)
     endpoint("/billing/invoices", "billing", validate_invoice, handle_invoice, require_key=True)

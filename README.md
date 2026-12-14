@@ -3,17 +3,19 @@
 An order and checkout backend built on [pgbaton](https://github.com/affniz/pgbaton): a
 transactional outbox, idempotency keys and scheduled jobs on PostgreSQL.
 
-Placing an order writes the order **and** four outbox messages in one PostgreSQL
+Placing an order writes the order **and** five outbox messages in one PostgreSQL
 transaction. Each message goes to its own destination:
 
 | Destination | What its handler does |
 | --- | --- |
 | `reserve_stock` | Reserves every line of the order, all or nothing |
-| `send_confirmation_email` | Sends the confirmation email |
-| `notify_warehouse` | Creates the shipment at the warehouse |
-| `sync_billing` | Creates the invoice in the (fake) billing API |
+| `take_payment` | Charges the customer's payment method through the (fake) payment provider, once the stock is reserved |
+| `send_confirmation_email` | Sends the confirmation email, once the order is paid |
+| `notify_warehouse` | Creates the shipment at the warehouse, once the order is paid. The units then come off stock on hand |
+| `sync_billing` | Creates the invoice in the (fake) billing API, once the order is paid |
 
-Either the order and all four messages are committed, or none of them are. pgbaton's
+A declined card cancels the order and releases its stock. Either the order and all
+five messages are committed, or none of them are. pgbaton's
 dispatcher then delivers the messages, with retries. The `Idempotency-Key` header on
 `POST /orders` is pgbaton's too, and so are the scheduled jobs that prune old data and
 alert when orders need attention. A dashboard at `/dashboard` shows all of it live.
@@ -70,7 +72,7 @@ starting more.
 | `checkout seed` | Sample products (idempotent) |
 | `checkout api` | HTTP API and dashboard on `$PORT` |
 | `checkout worker` | pgbaton dispatcher and scheduler; SIGTERM finishes in-flight work, then exits |
-| `checkout fake-services` | Fake email, warehouse and billing APIs on `$FAKE_SERVICES_PORT` |
+| `checkout fake-services` | Fake payment, email, warehouse and billing APIs on `$FAKE_SERVICES_PORT` |
 | `checkout dev` | All of the above in one process |
 | `checkout simulate` | Checkout traffic against a running API |
 
@@ -92,7 +94,12 @@ Covered:
   failed request isn't remembered.
 - Validation.
 - Overselling, both from orders that aren't reserved yet and from concurrent checkouts of the last unit.
-- Retries that leave exactly one invoice.
+- Retries that leave exactly one payment and one invoice.
+- A declined card: the order is cancelled, its stock released, and nothing is confirmed,
+  shipped or billed.
+- The payment API down for every attempt, then an operator's retry or cancel.
+- Stock coming off on-hand when the warehouse takes the order.
+- Orders placed before payments existed.
 - Permanent failures, running out of attempts, and operator retries.
 - Stock running out between checkout and reservation.
 - Two workers that never deliver a message twice.
@@ -103,10 +110,11 @@ Covered:
 ## Operations dashboard
 
 `/dashboard` refreshes every 2 seconds. It shows:
-- Orders and revenue.
+- Orders, money taken, and cancellations.
 - The outbox backlog and how long the oldest due message has waited.
 - Delivery attempts over time (succeeded, will retry, dead).
-- Per-destination status, failure rate and p50/p95 run time.
+- Per-destination status (including jobs a cancelled order skipped), failure rate and
+  p50/p95 run time.
 - Dead jobs (failed messages), each with a **Retry** button.
 - Recent failures, latest orders and stock levels.
 - Workers, from their heartbeats.
@@ -122,12 +130,13 @@ Set `ADMIN_TOKEN` to protect `/admin/*`. The dashboard then asks for the token.
 
 | | |
 | --- | --- |
-| `POST /orders` | `{"customerEmail": "...", "items": [{"sku": "MUG-001", "quantity": 2}]}` with an optional `Idempotency-Key` header (1–255 chars). Returns `201` with the order. Repeating the key with the same body returns `200` and the first response, unchanged; `GET /orders/{id}` has the current state. Repeating it with a different body returns `422`. A product that can't cover the order returns `409 insufficient_stock`, and that isn't remembered: the same key works once there's stock. |
-| `GET /orders/{id}` | The order, its stock status, the IDs from the external services, and each message's pgbaton status (`pending`, `delivered` or `failed`). `status` is `processing`, `completed` or `needs_attention`. |
+| `POST /orders` | `{"customerEmail": "...", "paymentMethod": "pm_card_visa", "items": [{"sku": "MUG-001", "quantity": 2}]}` with an optional `Idempotency-Key` header (1–255 chars). Returns `201` with the order. Repeating the key with the same body returns `200` and the first response, unchanged; `GET /orders/{id}` has the current state. Repeating it with a different body returns `422`. A product that can't cover the order returns `409 insufficient_stock`, and that isn't remembered: the same key works once there's stock. |
+| `GET /orders/{id}` | The order, its stock and payment status, the IDs from the external services, and each message's pgbaton status (`pending`, `delivered` or `failed`; for a cancelled order, `declined` for the payment and `skipped` for the jobs after it). `status` is `processing`, `completed`, `needs_attention` or `cancelled`, with `cancelReason` `payment_declined` or `cancelled_by_operator`. |
 | `GET /products` | Products with on-hand, reserved and available counts |
 | `GET /health` | Database reachable |
 | `GET /admin/jobs?status=dead` | Outbox messages (`dead`, `done`, `pending`) |
-| `POST /admin/jobs/{id}/retry` | Give a failed message a fresh round of attempts. Returns the ids retried. |
+| `POST /admin/jobs/{id}/retry` | Give a failed message, and the order's other failed messages, a fresh round of attempts. Returns the ids retried. |
+| `POST /admin/orders/{id}/cancel` | Cancel an order that isn't paid and release its stock. `409 order_paid` for a paid order (there are no refunds), `409 payment_in_progress` while its payment is still being attempted. Returns the order. |
 | `POST /admin/scheduled/{name}/run` | Run a scheduled job on the scheduler's next check |
 | `POST /admin/products/{sku}/restock` | `{"quantity": 10}` |
 
@@ -144,12 +153,12 @@ then gets its stored response. Inside, `place_order`:
 2. Checks availability: on hand, minus reserved, minus quantities in orders whose
    reservation hasn't run yet. So two checkouts can't both take the last unit.
 3. Inserts the order and its items.
-4. Calls `aemit_many()` with four envelopes, one per destination, keyed by the order
+4. Calls `aemit_many()` with five envelopes, one per destination, keyed by the order
    id. pgbaton inserts them in the caller's transaction and never commits on its own.
 
 If anything raises, the order, its messages and the key's claim all roll back.
 
-**Delivery.** `checkout worker` runs a pgbaton `Dispatcher` with the four handlers.
+**Delivery.** `checkout worker` runs a pgbaton `Dispatcher` with the five handlers.
 It claims due messages with `FOR UPDATE SKIP LOCKED` and a lease, and keeps up to
 `DISPATCHER_CONCURRENCY` sends (50) in flight, claiming more as slots free up. Handlers
 run with no transaction open, and each outcome is recorded as soon as its send finishes,
@@ -159,25 +168,61 @@ so a slow send holds up nothing else:
 | --- | --- |
 | returns | `delivered` |
 | raises `PermanentFailure`, e.g. a 4xx from a service, or no stock | `failed` at once |
-| raises anything else: timeouts, network errors, 5xx/408/429, still waiting for stock | Retries after the next delay (5 s, 30 s, 2 min … ±20% by default), then `failed` after the last attempt |
+| raises anything else: timeouts, network errors, 5xx/408/429, still waiting for stock or payment | Retries after the next delay (5 s, 30 s, 2 min … ±20% by default), then `failed` after the last attempt |
 
 A worker that dies loses its leases, and another worker retries those messages.
 
-**Ordering without dependencies.** pgbaton has no "deliver B after A", so the email,
-warehouse and billing handlers wait for the order's stock reservation. They poll for
-up to `RESERVATION_WAIT_SECONDS`, which covers `reserve_stock` running alongside them,
-and are retried after that. If the reservation **failed**, they fail permanently, so
-no confirmation, shipment or invoice goes out for stock you don't have. Retrying any
-of that order's messages retries the reservation too, and puts its quantities back
-into promised stock. So you restock, retry, and the order completes.
+**Ordering without dependencies.** pgbaton has no "deliver B after A", so the handlers
+wait for what they need: `take_payment` for the stock reservation, and the email,
+warehouse and billing handlers for the payment. They poll for up to
+`RESERVATION_WAIT_SECONDS`, which covers the step before running alongside them, and
+are retried after that.
+- If the reservation **failed**, the payment and everything after it fail permanently:
+  no charge, confirmation, shipment or invoice for stock you don't have.
+- If the payment API couldn't be reached on any attempt, the payment's `on_attempt`
+  hook marks the order's payment failed, in the transaction that fails the message, and
+  the jobs after it fail permanently too. The stock stays reserved for the customer.
+- Retrying any of an order's failed messages retries all of them, and puts a failed
+  reservation or payment back to pending. So you restock (or wait for the payment
+  API), retry, and the order completes.
+
+**Payment.** `take_payment` sends the order's total and the customer's payment method
+(a provider token, never card data) with the `Idempotency-Key` `<order>:payment`, so the
+customer is charged once however often the message is delivered. The outcomes:
+- Paid: the payment id is stored, and the email, shipment and invoice go out.
+- Declined (`402`): that's the customer's answer, not a fault. In one transaction the
+  order is cancelled (`cancelReason: payment_declined`) and its stock released. The
+  message counts as delivered, and the jobs still waiting find the order cancelled and
+  do nothing, so nothing is left for an operator.
+
+The fake provider declines `pm_card_declined` and `pm_card_insufficient_funds`, and
+takes any other payment method.
+
+**Stock.** An order's stock moves `pending → reserved → shipped`, or ends `released`:
+- Checkout only checks availability. `reserve_stock` holds the units
+  (`stock_reserved`).
+- When the warehouse accepts the shipment, the units come off `stock_on_hand` and out
+  of `stock_reserved`, in the transaction that stores the shipment id.
+- When an order is cancelled, its held units are released, and quantities that were
+  never reserved stop counting as promised.
+
+An operator can cancel an order that isn't paid, say one whose payment failed for good,
+with `POST /admin/orders/{id}/cancel`. A paid order can't be cancelled, because nothing
+refunds the payment. A payment still being attempted can't be either: it might be
+charging the card at that moment.
+
+Locks are taken in one order everywhere (an order's outbox messages, then the order,
+then its products in id order), so cancels, retries and handlers can't deadlock.
 
 **At-least-once, made safe.** pgbaton records the outcome after the handler returns.
 A crash in between means the message is delivered again, so every handler is idempotent:
 - The reservation checks the order's `stock_status` under a row lock.
-- External calls send a stable `Idempotency-Key` (`<order>:billing-invoice` and so on),
-  which the services honour.
-- The fake billing API creates an invoice and then returns 500 or hangs. The retry
-  gets the same invoice back, and the tests check there's exactly one.
+- External calls send a stable `Idempotency-Key` (`<order>:payment`,
+  `<order>:billing-invoice` and so on), which the services honour.
+- Shipping and releasing stock check the order's `stock_status` under a row lock.
+- The fake payment and billing APIs take the payment or create the invoice and then
+  return 500 or hang. The retry gets the same result back, and the tests check there's
+  exactly one payment and one invoice.
 
 **Attempt history.** pgbaton keeps only the latest attempt count and error on a
 message, so every attempt is also logged in `delivery_attempts`, which feeds the
@@ -191,7 +236,8 @@ dashboard's chart, failure rates and run times:
 
 **Order status** is read from the order itself, so pruning delivered messages doesn't
 lose it:
-- Stock reserved and the email, shipment and invoice all recorded → `completed`.
+- Cancelled → `cancelled`.
+- Paid and shipped, with the email and invoice recorded → `completed`.
 - Otherwise, any failed message → `needs_attention`.
 - Otherwise → `processing`.
 
@@ -228,12 +274,24 @@ Settings can also go in a `.env` file.
 
 ## Known limits and trade-offs
 
-- **The dependent deliveries poll for the reservation.** In the normal case the
-  reservation runs alongside them and the wait is short. If `reserve_stock` is
-  delayed, the others use up attempts waiting.
+- **The later jobs poll for the step before them.** In the normal case it runs
+  alongside them and the wait is short. If the payment is being retried, the jobs
+  after it use up attempts waiting, and those waits show as failed attempts on the
+  dashboard.
+- **No refunds, and no customer-facing cancel.** Only an unpaid order can be cancelled,
+  and only by an operator.
+- **Payment is taken after checkout, not during it.** `POST /orders` returns `201`
+  before the card is charged. A client learns about a decline by reading the order
+  (`GET /orders/{id}`), and no email tells the customer. The payment is taken in
+  full, not authorised and then captured at shipping.
+- **Stock leaves on-hand when the warehouse accepts the shipment**, not when it's
+  picked or shipped. Nothing models returns.
 - **Local writes are idempotent, not exactly-once.** A handler's database work and
   pgbaton's "delivered" are separate commits.
 - **This app adds an index to `pgbaton.outbox`** for failed messages, which the
   dashboard and the alert look up by order.
 - **The external services are fakes.** `services.py` is the only place to change for
-  real ones, as long as they accept an idempotency key.
+  real ones, as long as they accept an idempotency key and report a decline as `402`.
+- **Upgrading an existing database:** `checkout migrate` adds the payment columns.
+  Orders placed before payments are marked `not_required` and complete without one,
+  and the units of orders the warehouse already has come off stock on hand.

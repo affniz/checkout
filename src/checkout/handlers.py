@@ -1,4 +1,4 @@
-"""Outbox handlers for the four side effects of an order.
+"""Outbox handlers for the five side effects of an order.
 
 pgbaton's Dispatcher claims due messages (FOR UPDATE SKIP LOCKED, with a lease) and keeps
 up to `concurrency` sends in flight. It calls the handler for each message's destination
@@ -8,11 +8,17 @@ with no transaction open, and records each outcome as soon as its send finishes:
   - it raises anything else: retried after the next delay of the retry policy, and
     failed after the last attempt.
 
+The jobs run in order without pgbaton knowing about it: take_payment waits for the
+stock to be reserved, and the email, warehouse and billing jobs wait for the payment.
+A declined payment cancels the order and releases its stock; the jobs still waiting
+then find the order cancelled and return without doing anything.
+
 Delivery is at least once (the outcome is recorded after the handler returns), so every
 handler is idempotent:
   - stock reservation is guarded by the order's stock_status under a row lock, and by
     the stock_reservations primary key;
-  - external calls send an Idempotency-Key derived from the order;
+  - external calls send an Idempotency-Key derived from the order, so a payment is
+    taken once however often it's retried;
   - ids returned by providers are stored with plain idempotent UPDATEs.
 """
 
@@ -27,8 +33,15 @@ from pgbaton.outbox import AttemptHook
 from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
-from checkout.orders import NOTIFY_WAREHOUSE, RESERVE_STOCK, SEND_CONFIRMATION_EMAIL, SYNC_BILLING
-from checkout.services import ServiceClient
+from checkout.orders import (
+    NOTIFY_WAREHOUSE,
+    RESERVE_STOCK,
+    SEND_CONFIRMATION_EMAIL,
+    SYNC_BILLING,
+    TAKE_PAYMENT,
+    release_stock,
+)
+from checkout.services import PaymentDeclined, ServiceClient
 
 log = logging.getLogger("checkout.handlers")
 
@@ -37,6 +50,10 @@ Handler = Callable[[Message], Awaitable[None]]
 
 class WaitingForReservation(Exception):
     """The order's stock isn't reserved yet. Retried."""
+
+
+class WaitingForPayment(Exception):
+    """The order isn't paid yet. Retried."""
 
 
 def build_dispatcher(
@@ -58,8 +75,32 @@ def build_dispatcher(
     async def reserve_stock(message: Message) -> None:
         await reserve_stock_for_order(pool, message.payload["order_id"])
 
+    async def take_payment(message: Message) -> None:
+        order = await wait_for_reservation(pool, message.payload["order_id"], reservation_wait_seconds)
+        if order is None or order["payment_status"] != "pending":
+            return  # cancelled, or an earlier delivery already took the payment (or was declined)
+        try:
+            result = await services.take_payment(
+                {"orderRef": order["public_id"], "amountCents": order["total_cents"],
+                 "currency": order["currency"], "paymentMethod": order["payment_method"]},
+                key=f"{order['public_id']}:payment",
+            )
+        except PaymentDeclined as exc:
+            # The customer's card said no: not something a retry or an operator can fix.
+            await decline_payment(pool, order["public_id"], f"{exc.code}: {exc}")
+            log.info("order %s cancelled: payment declined (%s)", order["public_id"], exc.code)
+            return
+        async with pool.connection() as conn:
+            await conn.execute(
+                "UPDATE orders SET payment_status = 'paid', payment_id = %s, payment_error = NULL, updated_at = now()"
+                " WHERE id = %s AND payment_status = 'pending'",
+                (result["paymentId"], order["id"]),
+            )
+
     async def send_confirmation_email(message: Message) -> None:
-        order, items = await wait_for_reservation(pool, message.payload["order_id"], reservation_wait_seconds)
+        if (paid := await wait_for_payment(pool, message.payload["order_id"], reservation_wait_seconds)) is None:
+            return
+        order, items = paid
         lines = [f"  {i['quantity']} x {i['name']} ({i['sku']}) @ {money(i['unit_price_cents'])}" for i in items]
         result = await services.send_email(
             {
@@ -74,16 +115,21 @@ def build_dispatcher(
         await _store(pool, order["id"], "email_message_id", result["messageId"])
 
     async def notify_warehouse(message: Message) -> None:
-        order, items = await wait_for_reservation(pool, message.payload["order_id"], reservation_wait_seconds)
+        if (paid := await wait_for_payment(pool, message.payload["order_id"], reservation_wait_seconds)) is None:
+            return
+        order, items = paid
         result = await services.create_shipment(
             {"orderRef": order["public_id"],
              "items": [{"sku": i["sku"], "quantity": i["quantity"]} for i in items]},
             key=f"{order['public_id']}:warehouse-shipment",
         )
-        await _store(pool, order["id"], "warehouse_shipment_id", result["shipmentId"])
+        # The warehouse has the order now: its units come off stock on hand.
+        await _store(pool, order["id"], "warehouse_shipment_id", result["shipmentId"], ship=True)
 
     async def sync_billing(message: Message) -> None:
-        order, items = await wait_for_reservation(pool, message.payload["order_id"], reservation_wait_seconds)
+        if (paid := await wait_for_payment(pool, message.payload["order_id"], reservation_wait_seconds)) is None:
+            return
+        order, items = paid
         result = await services.create_invoice(
             {
                 "externalRef": order["public_id"],
@@ -92,6 +138,7 @@ def build_dispatcher(
                 "lines": [{"sku": i["sku"], "description": i["name"], "quantity": i["quantity"],
                            "unitAmountCents": i["unit_price_cents"]} for i in items],
                 "totalCents": order["total_cents"],
+                "paymentId": order["payment_id"],
             },
             key=f"{order['public_id']}:billing-invoice",
         )
@@ -99,6 +146,7 @@ def build_dispatcher(
 
     for name, fn in [
         (RESERVE_STOCK, reserve_stock),
+        (TAKE_PAYMENT, take_payment),
         (SEND_CONFIRMATION_EMAIL, send_confirmation_email),
         (NOTIFY_WAREHOUSE, notify_warehouse),
         (SYNC_BILLING, sync_billing),
@@ -162,6 +210,14 @@ def attempt_logger(worker_id: str) -> AttemptHook:
                 {**values, "destination": m.destination, "order_id": m.key, "worker_id": worker_id,
                  "started_at": attempt.started_at},
             )
+        if m.destination == TAKE_PAYMENT and attempt.status == "failed":
+            # Out of attempts (or failed for good): tell the jobs waiting for the payment,
+            # in the same transaction that fails the message.
+            await conn.execute(
+                "UPDATE orders SET payment_status = 'failed', payment_error = %s, updated_at = now()"
+                " WHERE public_id = %s AND payment_status = 'pending'",
+                (attempt.error, m.key),
+            )
 
     return on_attempt
 
@@ -175,8 +231,8 @@ async def reserve_stock_for_order(pool: AsyncConnectionPool, order_id: str) -> N
         order = await cur.fetchone()
         if order is None:
             raise PermanentFailure(f"order {order_id} not found")
-        if order["stock_status"] == "reserved":
-            return  # an earlier delivery of this message already reserved it
+        if order["stock_status"] in ("reserved", "shipped", "released"):
+            return  # an earlier delivery already reserved it, or the order was cancelled
 
         cur = await conn.execute(
             "SELECT oi.product_id, oi.sku, oi.quantity, p.stock_on_hand - p.stock_reserved AS unreserved"
@@ -215,27 +271,21 @@ async def reserve_stock_for_order(pool: AsyncConnectionPool, order_id: str) -> N
 
 async def wait_for_reservation(
     pool: AsyncConnectionPool, order_id: str, wait_seconds: float
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return (order, items) once the order's stock is reserved.
+) -> dict[str, Any] | None:
+    """The order, once its stock is reserved; None if it was cancelled.
 
-    pgbaton has no "deliver B after A", and an order's four messages are usually claimed
-    in the same batch, so this waits briefly in-process for reserve_stock to finish.
-    Beyond that the attempt is retried later. If the reservation failed, this fails for
-    good: we never confirm, ship or bill an order whose stock wasn't reserved.
+    pgbaton has no "deliver B after A", and an order's messages are usually claimed
+    together, so this waits briefly in-process for reserve_stock to finish. Beyond that
+    the attempt is retried later. If the reservation failed, this fails for good: we
+    never charge for stock we don't have.
     """
     deadline = time.monotonic() + wait_seconds
     while True:
-        async with pool.connection() as conn:
-            cur = await conn.execute("SELECT * FROM orders WHERE public_id = %s", (order_id,))
-            order = await cur.fetchone()
-            if order is None:
-                raise PermanentFailure(f"order {order_id} not found")
-            if order["stock_status"] == "reserved":
-                cur = await conn.execute(
-                    "SELECT sku, name, quantity, unit_price_cents FROM order_items WHERE order_id = %s ORDER BY sku",
-                    (order["id"],),
-                )
-                return order, await cur.fetchall()
+        order = await _read_order(pool, order_id)
+        if order["cancelled_at"] is not None:
+            return None
+        if order["stock_status"] in ("reserved", "shipped"):
+            return order
         if order["stock_status"] == "failed":
             raise PermanentFailure(f"stock was not reserved: {order['stock_error']}")
         if time.monotonic() >= deadline:
@@ -243,15 +293,84 @@ async def wait_for_reservation(
         await asyncio.sleep(0.1)
 
 
-async def _store(pool: AsyncConnectionPool, order_pk: int, column: str, value: str) -> None:
-    """Store a provider's id, and mark the order completed once everything is done."""
+async def wait_for_payment(
+    pool: AsyncConnectionPool, order_id: str, wait_seconds: float
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """(order, items) once the order is paid; None if it was cancelled. Waits like
+    wait_for_reservation, and fails for good if the stock or the payment did: we never
+    confirm, ship or bill an order that isn't paid."""
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        order = await _read_order(pool, order_id)
+        if order["cancelled_at"] is not None:
+            return None
+        # Orders placed before payments existed need only their stock.
+        legacy = order["payment_status"] == "not_required" and order["stock_status"] in ("reserved", "shipped")
+        if order["payment_status"] == "paid" or legacy:
+            async with pool.connection() as conn:
+                cur = await conn.execute(
+                    "SELECT sku, name, quantity, unit_price_cents FROM order_items WHERE order_id = %s ORDER BY sku",
+                    (order["id"],),
+                )
+                return order, await cur.fetchall()
+        if order["stock_status"] == "failed":
+            raise PermanentFailure(f"stock was not reserved: {order['stock_error']}")
+        if order["payment_status"] == "failed":
+            raise PermanentFailure(f"payment was not taken: {order['payment_error']}")
+        if time.monotonic() >= deadline:
+            raise WaitingForPayment("waiting for the payment")
+        await asyncio.sleep(0.1)
+
+
+async def _read_order(pool: AsyncConnectionPool, order_id: str) -> dict[str, Any]:
+    async with pool.connection() as conn:
+        cur = await conn.execute("SELECT * FROM orders WHERE public_id = %s", (order_id,))
+        order = await cur.fetchone()
+    if order is None:
+        raise PermanentFailure(f"order {order_id} not found")
+    return order
+
+
+async def decline_payment(pool: AsyncConnectionPool, order_id: str, reason: str) -> None:
+    """Record a declined payment: cancel the order and release its stock, together."""
+    async with pool.connection() as conn, conn.transaction():
+        cur = await conn.execute("SELECT * FROM orders WHERE public_id = %s FOR UPDATE", (order_id,))
+        order = await cur.fetchone()
+        if order is None or order["cancelled_at"] is not None:
+            return
+        await conn.execute(
+            "UPDATE orders SET payment_status = 'declined', payment_error = %s, cancelled_at = now(),"
+            " cancel_reason = 'payment_declined', updated_at = now() WHERE id = %s",
+            (reason, order["id"]),
+        )
+        await release_stock(conn, order)
+
+
+async def _store(pool: AsyncConnectionPool, order_pk: int, column: str, value: str, *, ship: bool = False) -> None:
+    """Store a provider's id, and mark the order completed once everything is done. With
+    ship=True, the order's reserved units also come off stock on hand."""
     assert column in ("email_message_id", "warehouse_shipment_id", "billing_invoice_id")
     async with pool.connection() as conn, conn.transaction():
+        cur = await conn.execute("SELECT stock_status FROM orders WHERE id = %s FOR UPDATE", (order_pk,))
+        order = await cur.fetchone()
+        if ship and order["stock_status"] == "reserved":
+            cur = await conn.execute(
+                "DELETE FROM stock_reservations WHERE order_id = %s RETURNING product_id, quantity", (order_pk,)
+            )
+            held = sorted((r["product_id"], r["quantity"]) for r in await cur.fetchall())
+            async with conn.cursor() as c:
+                await c.executemany(
+                    "UPDATE products SET stock_on_hand = stock_on_hand - %s, stock_reserved = stock_reserved - %s"
+                    " WHERE id = %s",
+                    [(qty, qty, product_id) for product_id, qty in held],
+                )
+            await conn.execute("UPDATE orders SET stock_status = 'shipped' WHERE id = %s", (order_pk,))
         await conn.execute(f"UPDATE orders SET {column} = %s, updated_at = now() WHERE id = %s", (value, order_pk))
         await conn.execute(
             "UPDATE orders SET completed_at = now() WHERE id = %s AND completed_at IS NULL"
-            " AND stock_status = 'reserved' AND email_message_id IS NOT NULL"
-            " AND warehouse_shipment_id IS NOT NULL AND billing_invoice_id IS NOT NULL",
+            " AND stock_status = 'shipped' AND payment_status IN ('paid', 'not_required')"
+            " AND email_message_id IS NOT NULL AND warehouse_shipment_id IS NOT NULL"
+            " AND billing_invoice_id IS NOT NULL",
             (order_pk,),
         )
 

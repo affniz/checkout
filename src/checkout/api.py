@@ -7,7 +7,8 @@
   GET  /dashboard                       operations dashboard (reads /admin/stats)
   GET  /admin/stats?window=15m|1h|24h
   GET  /admin/jobs?status=dead          outbox messages
-  POST /admin/jobs/{id}/retry           a fresh round of attempts for a failed message
+  POST /admin/jobs/{id}/retry           a fresh round of attempts for an order's failed messages
+  POST /admin/orders/{id}/cancel        cancel an unpaid order and release its stock
   POST /admin/scheduled/{name}/run      run a scheduled job on the next check
   POST /admin/products/{sku}/restock    {"quantity": 10}
 
@@ -27,7 +28,7 @@ from fastapi.responses import JSONResponse, Response
 from pgbaton import jobs
 
 from checkout.db import Runtime
-from checkout.orders import CheckoutError, RetryRefused, get_order, place_order, retry_failed_message
+from checkout.orders import CheckoutError, Refused, cancel_order, get_order, place_order, retry_failed_message
 from checkout.stats import WINDOWS, get_stats
 
 log = logging.getLogger("checkout.api")
@@ -66,14 +67,14 @@ def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
         if manage_runtime:
             await runtime.close()
 
-    app = FastAPI(title="Checkout API", version="3.0.0", lifespan=lifespan, docs_url="/docs", redoc_url=None)
+    app = FastAPI(title="Checkout API", version="4.0.0", lifespan=lifespan, docs_url="/docs", redoc_url=None)
 
     @app.exception_handler(CheckoutError)
     async def _checkout_error(_: Request, exc: CheckoutError) -> JSONResponse:
         return error(exc.status, exc.code, exc.message, exc.details)
 
-    @app.exception_handler(RetryRefused)
-    async def _retry_refused(_: Request, exc: RetryRefused) -> JSONResponse:
+    @app.exception_handler(Refused)
+    async def _refused(_: Request, exc: Refused) -> JSONResponse:
         return error(exc.status, exc.code, exc.message)
 
     @app.exception_handler(Exception)
@@ -182,6 +183,15 @@ def create_app(runtime: Runtime, *, manage_runtime: bool = False) -> FastAPI:
             retried = await retry_failed_message(conn, int(message_id))
         log.info("retrying outbox message(s) %s", retried)
         return JSONResponse({"retried": retried, "status": "pending"}, 202)
+
+    @app.post("/admin/orders/{order_id}/cancel", dependencies=admin)
+    async def cancel(order_id: str) -> dict[str, Any]:
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                settled = await cancel_order(conn, order_id)
+            order = await get_order(conn, order_id)
+        log.info("order %s cancelled by an operator; settling message(s) %s", order_id, settled)
+        return order or {}
 
     @app.post("/admin/scheduled/{name}/run", dependencies=admin)
     async def run_scheduled(name: str) -> JSONResponse:

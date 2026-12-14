@@ -1,7 +1,8 @@
 """Realistic checkout traffic for the dashboard.
 
 About 10% of checkouts are sent twice with the same Idempotency-Key (a client
-retry), and products running low are restocked now and then (a delivery).
+retry), about 5% pay with a card the fake payment provider declines, and products
+running low are restocked now and then (a delivery).
 """
 
 import asyncio
@@ -11,6 +12,7 @@ from collections import Counter
 
 import httpx
 
+DECLINED_CARDS = ["pm_card_declined", "pm_card_insufficient_funds"]
 NAMES = ["ada", "grace", "alan", "edsger", "barbara", "ken", "margaret", "linus", "radia", "donald"]
 
 
@@ -38,6 +40,7 @@ async def simulate(api: str, rate: float, duration: float, admin_token: str | No
             for _ in range(random.randint(1, 3)):
                 lines[random.choice(products)["sku"]] += random.randint(1, 2)
             body = {"customerEmail": f"{random.choice(NAMES)}.{random.randint(100, 999)}@example.com",
+                    "paymentMethod": random.choice(DECLINED_CARDS) if random.random() < 0.05 else "pm_card_visa",
                     "items": [{"sku": sku, "quantity": q} for sku, q in lines.items()]}
             headers = {"idempotency-key": f"sim-{uuid.uuid4()}"}
             for _ in range(2 if random.random() < 0.1 else 1):

@@ -1,4 +1,4 @@
-"""Placing an order: one transaction writes the order and its four outbox messages, and
+"""Placing an order: one transaction writes the order and its five outbox messages, and
 pgbaton's idempotency keys make repeats safe."""
 
 import asyncio
@@ -11,12 +11,13 @@ from checkout.orders import JOB_NAMES, CheckoutError, place_order
 from conftest import order_body, query, scalar
 
 
-async def test_order_and_its_four_messages_are_written_together(runtime):
+async def test_order_and_its_five_messages_are_written_together(runtime):
     order, replayed = await place_order(runtime.pool, order_body(("MUG-001", 2), ("TEE-001", 1)))
     assert not replayed
     assert order["status"] == "processing"
     assert order["totalCents"] == 2 * 1200 + 2500
     assert order["stock"] == {"status": "pending", "error": None}
+    assert order["payment"] == {"status": "pending", "method": "pm_card_visa", "paymentId": None, "error": None}
 
     messages = await query(runtime, "SELECT destination, topic, key, payload, status FROM pgbaton.outbox ORDER BY id")
     assert [m["destination"] for m in messages] == JOB_NAMES
@@ -24,7 +25,7 @@ async def test_order_and_its_four_messages_are_written_together(runtime):
     assert {m["key"] for m in messages} == {order["id"]}
     assert {m["status"] for m in messages} == {"pending"}
     assert messages[0]["payload"] == {"order_id": order["id"]}
-    assert [j["status"] for j in order["jobs"]] == ["pending"] * 4
+    assert [j["status"] for j in order["jobs"]] == ["pending"] * 5
 
 
 async def test_a_failing_message_insert_rolls_back_the_whole_order(runtime):
@@ -60,7 +61,7 @@ async def test_a_repeated_key_replays_the_first_response(runtime):
     assert (replayed1, replayed2) == (False, True)
     assert json.dumps(first) == json.dumps(second)  # identical, key order included
     assert await scalar(runtime, "SELECT count(*) FROM orders") == 1
-    assert await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox") == 4
+    assert await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox") == 5
 
     with pytest.raises(CheckoutError) as exc:
         await place_order(runtime.pool, order_body(("MUG-001", 2)), idempotency_key="same-key-1")
@@ -84,7 +85,7 @@ async def test_concurrent_requests_with_one_key_create_one_order(runtime):
     results = await asyncio.gather(*[place_order(runtime.pool, body, idempotency_key="race-key-1") for _ in range(6)])
     assert len({order["id"] for order, _ in results}) == 1
     assert sum(not replayed for _, replayed in results) == 1
-    assert await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox") == 4
+    assert await scalar(runtime, "SELECT count(*) FROM pgbaton.outbox") == 5
 
 
 @pytest.mark.parametrize("body, field", [
@@ -93,6 +94,9 @@ async def test_concurrent_requests_with_one_key_create_one_order(runtime):
     ({"customerEmail": "a@example.com", "items": [{"sku": "MUG-001", "quantity": 0}]}, "items[0].quantity"),
     ({"customerEmail": "a@example.com", "items": [{"sku": "MUG-001", "quantity": True}]}, "items[0].quantity"),
     ({"customerEmail": "a@example.com", "items": [{"quantity": 1}]}, "items[0].sku"),
+    ({"customerEmail": "a@example.com", "items": [{"sku": "MUG-001", "quantity": 1}]}, "paymentMethod"),
+    ({"customerEmail": "a@example.com", "paymentMethod": " ", "items": [{"sku": "MUG-001", "quantity": 1}]},
+     "paymentMethod"),
 ])
 async def test_validation(runtime, body, field):
     with pytest.raises(CheckoutError) as exc:

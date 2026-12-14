@@ -142,5 +142,7 @@ def run_until_idle(runtime: Runtime, services_http: httpx.AsyncClient):
     return run
 
 
-def order_body(*items: tuple[str, int], email: str = "buyer@example.com") -> dict[str, Any]:
-    return {"customerEmail": email, "items": [{"sku": sku, "quantity": qty} for sku, qty in items]}
+def order_body(*items: tuple[str, int], email: str = "buyer@example.com",
+               payment_method: str = "pm_card_visa") -> dict[str, Any]:
+    return {"customerEmail": email, "paymentMethod": payment_method,
+            "items": [{"sku": sku, "quantity": qty} for sku, qty in items]}

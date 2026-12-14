@@ -29,16 +29,25 @@ CREATE TABLE IF NOT EXISTS orders (
     total_cents           integer     NOT NULL CHECK (total_cents >= 0),
     currency              text        NOT NULL DEFAULT 'USD',
     -- pending: not reserved yet (its quantities still count against availability at
-    -- checkout); reserved: stock held; failed: could not reserve.
-    stock_status          text        NOT NULL DEFAULT 'pending'
-                                      CHECK (stock_status IN ('pending', 'reserved', 'failed')),
+    -- checkout); reserved: stock held; failed: could not reserve; shipped: handed to the
+    -- warehouse, so off stock on hand; released: the order was cancelled.
+    stock_status          text        NOT NULL DEFAULT 'pending',
     stock_error           text,
+    -- The customer's payment method: a token from the payment provider, never card data.
+    payment_method        text,
+    -- pending: not charged yet; paid; declined (the order is cancelled); failed: the
+    -- payment API couldn't be reached in time; not_required: placed before payments.
+    payment_status        text        NOT NULL DEFAULT 'pending',
+    payment_id            text,
+    payment_error         text,
     email_message_id      text,
     warehouse_shipment_id text,
     billing_invoice_id    text,
-    -- Set when stock is reserved and the email, shipment and invoice all exist. Order
+    -- Set when the order is paid and shipped and the email and invoice exist. Order
     -- status doesn't depend on outbox rows, which maintenance prunes once delivered.
     completed_at          timestamptz,
+    cancelled_at          timestamptz,
+    cancel_reason         text,
     created_at            timestamptz NOT NULL DEFAULT now(),
     updated_at            timestamptz NOT NULL DEFAULT now()
 );
@@ -56,7 +65,8 @@ CREATE TABLE IF NOT EXISTS order_items (
 );
 CREATE INDEX IF NOT EXISTS order_items_product_idx ON order_items (product_id);
 
--- One row per (order, product) once reserved: the key makes reservation idempotent.
+-- Stock held for an order: one row per (order, product) from reservation until the
+-- order ships (its units come off stock on hand) or is cancelled (they're released).
 CREATE TABLE IF NOT EXISTS stock_reservations (
     order_id   bigint      NOT NULL REFERENCES orders (id),
     product_id integer     NOT NULL REFERENCES products (id),
@@ -92,6 +102,35 @@ CREATE TABLE IF NOT EXISTS workers (
     started_at timestamptz NOT NULL DEFAULT now(),
     last_seen  timestamptz NOT NULL DEFAULT now()
 );
+
+-- Databases created before payments: add the new columns. Orders placed before then
+-- need no payment, and the warehouse already has the units of any order it got a
+-- shipment for, so those come off stock on hand.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status text;
+UPDATE orders SET payment_status = 'not_required' WHERE payment_status IS NULL;
+ALTER TABLE orders ALTER COLUMN payment_status SET DEFAULT 'pending',
+                   ALTER COLUMN payment_status SET NOT NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_id text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_error text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason text;
+ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_stock_status_check;
+ALTER TABLE orders ADD CONSTRAINT orders_stock_status_check
+    CHECK (stock_status IN ('pending', 'reserved', 'failed', 'shipped', 'released'));
+ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_payment_status_check;
+ALTER TABLE orders ADD CONSTRAINT orders_payment_status_check
+    CHECK (payment_status IN ('pending', 'paid', 'declined', 'failed', 'not_required'));
+WITH shipped AS (
+    UPDATE orders SET stock_status = 'shipped'
+     WHERE stock_status = 'reserved' AND warehouse_shipment_id IS NOT NULL RETURNING id
+), units AS (
+    DELETE FROM stock_reservations r USING shipped s WHERE r.order_id = s.id
+    RETURNING r.product_id, r.quantity
+)
+UPDATE products p SET stock_on_hand = p.stock_on_hand - u.qty, stock_reserved = p.stock_reserved - u.qty
+  FROM (SELECT product_id, sum(quantity) AS qty FROM units GROUP BY product_id) u
+ WHERE p.id = u.product_id;
 
 -- Orders find their messages by outbox key (the order id), which pgbaton indexes. Add a
 -- small index for failed messages, which the dashboard and the alert look for. (Before

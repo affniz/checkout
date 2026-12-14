@@ -1,11 +1,14 @@
 """Checkout: validate, price, check stock, and write the order plus its outbox messages
-in one transaction.
+in one transaction. Also what operators do to orders: retry and cancel.
 
 pgbaton does the two hard parts:
   - aidempotent() claims the Idempotency-Key in the same transaction, so one request per
     key does the work and duplicates (even concurrent ones) get its response back;
-  - aemit_many() writes the four outbox messages in the same transaction, so they
+  - aemit_many() writes the five outbox messages in the same transaction, so they
     commit if and only if the order does.
+
+Locks are always taken in the same order, so these can't deadlock with each other or
+with the handlers: an order's outbox messages, then the order, then its products.
 """
 
 import re
@@ -18,18 +21,23 @@ from pgbaton import Envelope, outbox
 from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
-# The four side effects of an order. Each is an outbox destination with its own handler.
+# The five side effects of an order. Each is an outbox destination with its own handler.
 RESERVE_STOCK = "reserve_stock"
+TAKE_PAYMENT = "take_payment"
 SEND_CONFIRMATION_EMAIL = "send_confirmation_email"
 NOTIFY_WAREHOUSE = "notify_warehouse"
 SYNC_BILLING = "sync_billing"
-JOB_NAMES = [RESERVE_STOCK, SEND_CONFIRMATION_EMAIL, NOTIFY_WAREHOUSE, SYNC_BILLING]
+JOB_NAMES = [RESERVE_STOCK, TAKE_PAYMENT, SEND_CONFIRMATION_EMAIL, NOTIFY_WAREHOUSE, SYNC_BILLING]
+# The jobs that only run once the order is paid. A cancelled order was never paid, so
+# none of them did anything for it.
+AFTER_PAYMENT = [SEND_CONFIRMATION_EMAIL, NOTIFY_WAREHOUSE, SYNC_BILLING]
 TOPIC = "order.placed"
 
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 MAX_LINES = 50
 MAX_QTY_PER_SKU = 1000
 MAX_IDEMPOTENCY_KEY = 255  # pgbaton's limit
+MAX_PAYMENT_METHOD = 255
 
 
 class CheckoutError(Exception):
@@ -40,8 +48,8 @@ class CheckoutError(Exception):
         self.status, self.code, self.message, self.details = status, code, message, details
 
 
-def validate_order_input(body: Any) -> tuple[str, list[tuple[str, int]]]:
-    """(customer email, [(sku, quantity)] merged and sorted by sku), or a 400."""
+def validate_order_input(body: Any) -> tuple[str, str, list[tuple[str, int]]]:
+    """(customer email, payment method, [(sku, quantity)] merged and sorted by sku), or a 400."""
     if not isinstance(body, dict):
         raise CheckoutError(400, "invalid_body", "Request body must be a JSON object")
     errors: list[dict[str, str]] = []
@@ -49,6 +57,11 @@ def validate_order_input(body: Any) -> tuple[str, list[tuple[str, int]]]:
     email = email.strip().lower() if isinstance(email, str) else ""
     if not EMAIL_RE.match(email):
         errors.append({"field": "customerEmail", "message": "must be a valid email address"})
+    payment_method = body.get("paymentMethod")
+    payment_method = payment_method.strip() if isinstance(payment_method, str) else ""
+    if not 1 <= len(payment_method) <= MAX_PAYMENT_METHOD:
+        errors.append({"field": "paymentMethod",
+                       "message": f"must be a payment method token of 1-{MAX_PAYMENT_METHOD} characters"})
 
     quantities: dict[str, int] = {}
     items = body.get("items")
@@ -74,7 +87,7 @@ def validate_order_input(body: Any) -> tuple[str, list[tuple[str, int]]]:
 
     if errors:
         raise CheckoutError(400, "validation_failed", "Request validation failed", errors)
-    return email, sorted(quantities.items())
+    return email, payment_method, sorted(quantities.items())
 
 
 async def place_order(
@@ -86,19 +99,19 @@ async def place_order(
     (replayed=True) and does nothing else. A request that fails (say, out of stock) is
     not remembered, so retrying it with the same key runs it again.
     """
-    email, items = validate_order_input(body)
+    email, payment_method, items = validate_order_input(body)
     if idempotency_key is not None and not 1 <= len(idempotency_key) <= MAX_IDEMPOTENCY_KEY:
         raise CheckoutError(400, "invalid_idempotency_key",
                             f"Idempotency-Key must be 1-{MAX_IDEMPOTENCY_KEY} characters")
 
     async def work(conn: AsyncConnection) -> dict[str, Any]:
-        return await _write_order(conn, email, items)
+        return await _write_order(conn, email, payment_method, items)
 
     async with pool.connection() as conn:
         if idempotency_key is None:
             async with conn.transaction():
                 return await work(conn), False
-        request = {"op": "place_order", "customerEmail": email, "items": items}
+        request = {"op": "place_order", "customerEmail": email, "paymentMethod": payment_method, "items": items}
         try:
             return await pgbaton.aidempotent(conn, idempotency_key, request, work)
         except pgbaton.IdempotencyKeyReused as exc:
@@ -106,7 +119,9 @@ async def place_order(
                                 "This Idempotency-Key was already used with a different request body") from exc
 
 
-async def _write_order(conn: AsyncConnection, email: str, items: list[tuple[str, int]]) -> dict[str, Any]:
+async def _write_order(
+    conn: AsyncConnection, email: str, payment_method: str, items: list[tuple[str, int]]
+) -> dict[str, Any]:
     skus = [sku for sku, _ in items]
     # Lock the products, in a fixed order so concurrent checkouts can't deadlock.
     # Concurrent checkouts of the same product queue up here, so two of them can never
@@ -139,8 +154,9 @@ async def _write_order(conn: AsyncConnection, email: str, items: list[tuple[str,
     public_id = f"ord_{secrets.token_hex(8)}"
     total = sum(products[sku]["price_cents"] * qty for sku, qty in items)
     cur = await conn.execute(
-        "INSERT INTO orders (public_id, customer_email, total_cents) VALUES (%s, %s, %s) RETURNING id",
-        (public_id, email, total),
+        "INSERT INTO orders (public_id, customer_email, payment_method, total_cents)"
+        " VALUES (%s, %s, %s, %s) RETURNING id",
+        (public_id, email, payment_method, total),
     )
     order_pk = (await cur.fetchone())["id"]
     async with conn.cursor() as c:
@@ -151,55 +167,117 @@ async def _write_order(conn: AsyncConnection, email: str, items: list[tuple[str,
              for sku, qty in items],
         )
 
-    # The order's four side effects, in the same transaction as the order itself.
+    # The order's five side effects, in the same transaction as the order itself.
     await pgbaton.aemit_many(conn, [
         Envelope(TOPIC, {"order_id": public_id}, destination=name, key=public_id) for name in JOB_NAMES
     ])
     return await get_order(conn, public_id) or {}
 
 
-# ---------------------------------------------------------------- operator retries
+# ---------------------------------------------------------------- stock
 
 
-class RetryRefused(Exception):
+async def release_stock(conn: AsyncConnection, order: dict[str, Any]) -> None:
+    """Give back the stock held for a cancelled order, in the caller's transaction. The
+    caller holds the order's row lock."""
+    if order["stock_status"] == "shipped":
+        raise ValueError(f"order {order['public_id']} has shipped; its stock can't be released")
+    cur = await conn.execute(
+        "DELETE FROM stock_reservations WHERE order_id = %s RETURNING product_id, quantity", (order["id"],)
+    )
+    held = sorted((r["product_id"], r["quantity"]) for r in await cur.fetchall())
+    async with conn.cursor() as c:  # products in id order, like every other writer
+        await c.executemany("UPDATE products SET stock_reserved = stock_reserved - %s WHERE id = %s",
+                            [(qty, product_id) for product_id, qty in held])
+    # "released" also stops a pending order's quantities counting against availability.
+    await conn.execute("UPDATE orders SET stock_status = 'released', updated_at = now() WHERE id = %s",
+                       (order["id"],))
+
+
+# ---------------------------------------------------------------- operator actions
+
+
+class Refused(Exception):
+    """An operator action that can't be done: maps onto an HTTP error."""
+
     def __init__(self, status: int, code: str, message: str) -> None:
         super().__init__(message)
         self.status, self.code, self.message = status, code, message
+
+
+async def _lock_order(conn: AsyncConnection, public_id: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Lock an order's outbox messages and then the order, in the caller's transaction."""
+    cur = await conn.execute(
+        "SELECT id, destination, status FROM pgbaton.outbox WHERE key = %s ORDER BY id FOR UPDATE", (public_id,)
+    )
+    messages = await cur.fetchall()
+    cur = await conn.execute("SELECT * FROM orders WHERE public_id = %s FOR UPDATE", (public_id,))
+    return messages, await cur.fetchone()
 
 
 async def retry_failed_message(conn: AsyncConnection, message_id: int) -> list[int]:
     """Give a failed message a fresh round of attempts (pgbaton's outbox.aretry), in the
     caller's transaction. Returns the ids of the messages retried.
 
-    An order's confirmation, shipment and invoice can't go out without its stock, so
-    retrying any of its messages while its reservation has failed retries the
-    reservation too, and puts the order's quantities back into "promised" stock.
+    The order's jobs depend on each other: no payment without stock, and no email,
+    shipment or invoice without payment. So this retries every failed message of the
+    order, and puts a failed reservation or payment back to pending. Retrying a job
+    that already did its work is harmless: every handler is idempotent.
     """
-    cur = await conn.execute(
-        "SELECT id, destination, key, status FROM pgbaton.outbox WHERE id = %s FOR UPDATE", (message_id,)
-    )
-    message = await cur.fetchone()
-    if message is None:
-        raise RetryRefused(404, "not_found", f"Message {message_id} not found")
-    if message["status"] != "failed":
-        raise RetryRefused(409, "not_failed", f"Message {message_id} is {message['status']}, not failed")
+    cur = await conn.execute("SELECT key FROM pgbaton.outbox WHERE id = %s", (message_id,))
+    row = await cur.fetchone()
+    if row is None:
+        raise Refused(404, "not_found", f"Message {message_id} not found")
+    messages, order = await _lock_order(conn, row["key"])
+    status = next((m["status"] for m in messages if m["id"] == message_id), None)
+    if status is None:
+        raise Refused(404, "not_found", f"Message {message_id} not found")
+    if status != "failed":
+        raise Refused(409, "not_failed", f"Message {message_id} is {status}, not failed")
 
-    ids = [message_id]
-    cur = await conn.execute("SELECT stock_status FROM orders WHERE public_id = %s FOR UPDATE", (message["key"],))
-    order = await cur.fetchone()
-    if order is not None and order["stock_status"] == "failed":
-        if message["destination"] != RESERVE_STOCK:
-            cur = await conn.execute(
-                "SELECT id FROM pgbaton.outbox WHERE key = %s AND destination = %s AND status = 'failed'"
-                " FOR UPDATE",
-                (message["key"], RESERVE_STOCK),
-            )
-            ids += [r["id"] for r in await cur.fetchall()]
+    if order is not None:
         await conn.execute(
-            "UPDATE orders SET stock_status = 'pending', stock_error = NULL, updated_at = now()"
-            " WHERE public_id = %s",
-            (message["key"],),
+            "UPDATE orders SET updated_at = now(),"
+            "  stock_status = CASE WHEN stock_status = 'failed' THEN 'pending' ELSE stock_status END,"
+            "  stock_error = CASE WHEN stock_status = 'failed' THEN NULL ELSE stock_error END,"
+            "  payment_status = CASE WHEN payment_status = 'failed' THEN 'pending' ELSE payment_status END,"
+            "  payment_error = CASE WHEN payment_status = 'failed' THEN NULL ELSE payment_error END"
+            " WHERE id = %s",
+            (order["id"],),
         )
+    ids = [m["id"] for m in messages if m["status"] == "failed"]
+    for mid in ids:
+        await outbox.aretry(conn, mid)
+    return ids
+
+
+async def cancel_order(conn: AsyncConnection, public_id: str) -> list[int]:
+    """Cancel an order that hasn't been paid, and release its stock, in the caller's
+    transaction. For an order whose payment failed for good (say, the payment API was
+    down for longer than the retries cover), or that is stuck without stock.
+
+    Its failed messages get one more attempt, in which they find the order cancelled
+    and do nothing, so nothing is left failed. Returns their ids.
+    """
+    messages, order = await _lock_order(conn, public_id)
+    if order is None:
+        raise Refused(404, "not_found", f"Order {public_id} not found")
+    if order["cancelled_at"] is not None:
+        return []
+    if order["payment_status"] in ("paid", "not_required"):
+        raise Refused(409, "order_paid", f"Order {public_id} is paid; refunds aren't supported")
+    if any(m["destination"] == TAKE_PAYMENT and m["status"] == "pending" for m in messages):
+        # It may be charging the card right now.
+        raise Refused(409, "payment_in_progress",
+                      f"Order {public_id} is still being charged; cancel it once its payment has failed")
+
+    await conn.execute(
+        "UPDATE orders SET cancelled_at = now(), cancel_reason = 'cancelled_by_operator', updated_at = now()"
+        " WHERE id = %s",
+        (order["id"],),
+    )
+    await release_stock(conn, order)
+    ids = [m["id"] for m in messages if m["status"] == "failed"]
     for mid in ids:
         await outbox.aretry(conn, mid)
     return ids
@@ -208,13 +286,27 @@ async def retry_failed_message(conn: AsyncConnection, message_id: int) -> list[i
 # ---------------------------------------------------------------- reading orders
 
 
-def derive_order_status(completed: bool, job_statuses: list[str]) -> str:
-    """completed | needs_attention | processing."""
+def derive_order_status(cancelled: bool, completed: bool, job_statuses: list[str]) -> str:
+    """cancelled | completed | needs_attention | processing."""
+    if cancelled:
+        return "cancelled"
     if completed:
         return "completed"
     if "failed" in job_statuses:
         return "needs_attention"
     return "processing"
+
+
+def job_status(order: dict[str, Any], name: str, message: dict[str, Any] | None) -> str:
+    """pgbaton's status for the message (pending, delivered or failed), except for a
+    cancelled order: its payment was declined, and the jobs after payment were skipped.
+    A missing message was delivered and later pruned."""
+    if order["cancelled_at"] is not None:
+        if name == TAKE_PAYMENT:
+            return "declined" if order["payment_status"] == "declined" else "skipped"
+        if name in AFTER_PAYMENT:
+            return "skipped"
+    return "delivered" if message is None else message["status"]
 
 
 async def jobs_by_order(conn: AsyncConnection, order_ids: list[str]) -> dict[str, dict[str, dict[str, Any]]]:
@@ -235,16 +327,17 @@ async def jobs_by_order(conn: AsyncConnection, order_ids: list[str]) -> dict[str
     return out
 
 
-def _job_view(name: str, m: dict[str, Any] | None) -> dict[str, Any]:
+def _job_view(order: dict[str, Any], name: str, m: dict[str, Any] | None) -> dict[str, Any]:
+    status = job_status(order, name, m)
     if m is None:
-        return {"id": None, "type": name, "status": "delivered", "attempts": None,
+        return {"id": None, "type": name, "status": status, "attempts": None,
                 "nextAttemptAt": None, "lastError": None}
     return {
         "id": m["id"],
         "type": name,
-        "status": m["status"],  # pgbaton's own: pending, delivered or failed
+        "status": status,
         "attempts": m["attempts"],
-        "nextAttemptAt": _iso(m["next_attempt_at"]) if m["status"] == "pending" else None,
+        "nextAttemptAt": _iso(m["next_attempt_at"]) if status == "pending" else None,
         "lastError": m["last_error"],
     }
 
@@ -260,22 +353,27 @@ async def get_order(conn: AsyncConnection, public_id: str) -> dict[str, Any] | N
     )
     items = await cur.fetchall()
     messages = (await jobs_by_order(conn, [public_id]))[public_id]
-    jobs = [_job_view(name, messages.get(name)) for name in JOB_NAMES]
+    jobs = [_job_view(order, name, messages.get(name)) for name in JOB_NAMES]
     return {
         "id": order["public_id"],
-        "status": derive_order_status(order["completed_at"] is not None, [j["status"] for j in jobs]),
+        "status": derive_order_status(order["cancelled_at"] is not None, order["completed_at"] is not None,
+                                      [j["status"] for j in jobs]),
         "customerEmail": order["customer_email"],
         "currency": order["currency"],
         "totalCents": order["total_cents"],
         "items": [{"sku": i["sku"], "name": i["name"], "quantity": i["quantity"],
                    "unitPriceCents": i["unit_price_cents"]} for i in items],
         "stock": {"status": order["stock_status"], "error": order["stock_error"]},
+        "payment": {"status": order["payment_status"], "method": order["payment_method"],
+                    "paymentId": order["payment_id"], "error": order["payment_error"]},
         "emailMessageId": order["email_message_id"],
         "warehouseShipmentId": order["warehouse_shipment_id"],
         "billingInvoiceId": order["billing_invoice_id"],
         "jobs": jobs,
         "createdAt": _iso(order["created_at"]),
         "completedAt": _iso(order["completed_at"]),
+        "cancelledAt": _iso(order["cancelled_at"]),
+        "cancelReason": order["cancel_reason"],
     }
 
 

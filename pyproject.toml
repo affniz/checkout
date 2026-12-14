@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "checkout"
-version = "3.0.0"
+version = "4.0.0"
 description = "Order & checkout backend: transactional outbox, idempotency keys and scheduled jobs on PostgreSQL with pgbaton"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -7,6 +7,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const JOB_LABELS = {
   reserve_stock: 'Reserve stock',
+  take_payment: 'Take payment',
   send_confirmation_email: 'Confirmation email',
   notify_warehouse: 'Notify warehouse',
   sync_billing: 'Sync billing',
@@ -14,11 +15,18 @@ const JOB_LABELS = {
 // Job states. Done/dead are good/bad (status colors); in-progress states use an ordinal blue ramp.
 // Key order = segment order in the status bars: green and red are never adjacent
 // (they collapse under red-green colour blindness).
+// Cancelled: the job of a cancelled order that had nothing left to do.
 const JOB_STATES = {
   done: { label: 'Done', color: 'var(--good)', icon: 'check' },
   running: { label: 'Running', color: 'var(--running)', icon: 'clock' },
   pending: { label: 'Pending', color: 'var(--pending)', icon: 'hollow' },
+  cancelled: { label: 'Cancelled', color: 'var(--cancelled)', icon: 'dash' },
   dead: { label: 'Dead', color: 'var(--critical)', icon: 'alert' },
+};
+// An order's dots can also show its payment declined.
+const DOT_STATES = {
+  ...JOB_STATES,
+  declined: { label: 'Declined', color: 'var(--warning)', icon: 'alert', darkGlyph: true },
 };
 // Attempt outcomes are status: they mean good / needs watching / bad.
 const OUTCOMES = {
@@ -38,6 +46,11 @@ const ORDER_STATUSES = {
   processing: { label: 'In progress', color: 'var(--running)', icon: 'clock' },
   completed: { label: 'Completed', color: 'var(--good)', icon: 'check' },
   needs_attention: { label: 'Needs attention', color: 'var(--critical)', icon: 'alert' },
+  cancelled: { label: 'Cancelled', color: 'var(--cancelled)', icon: 'dash' },
+};
+const CANCEL_REASONS = {
+  payment_declined: 'Payment declined',
+  cancelled_by_operator: 'Cancelled by operator',
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -178,7 +191,11 @@ function renderKpis(d) {
   const activeWorkers = d.workers.filter((w) => w.lastSeen && now - Date.parse(w.lastSeen) < 30_000).length;
   const lagWarn = b.oldestReadyWaitMs !== null && b.oldestReadyWaitMs > 30_000;
   const tiles = [
-    { label: 'Orders placed', value: fmtCompact(d.orders.placed), note: `${fmtMoney(d.orders.revenueCents)} revenue` },
+    {
+      label: 'Orders placed',
+      value: fmtCompact(d.orders.placed),
+      note: `${fmtMoney(d.orders.revenueCents)} paid · ${fmtInt(d.orders.byStatus.cancelled)} cancelled`,
+    },
     {
       label: 'Orders completed',
       value: fmtCompact(d.orders.byStatus.completed),
@@ -442,7 +459,7 @@ function renderOrders(d) {
         el('td', { class: 'mono' }, o.id),
         el('td', {}, o.customerEmail),
         el('td', { class: 'num' }, fmtMoney(o.totalCents, o.currency)),
-        el('td', {}, statusLabel(ORDER_STATUSES[o.status])),
+        el('td', {}, statusLabel(ORDER_STATUSES[o.status], o.status === 'cancelled' ? CANCEL_REASONS[o.cancelReason] ?? 'Cancelled' : undefined)),
         el('td', {}, jobDots(o.jobs)),
         el('td', {}, fmtAgo(o.createdAt, now)),
       ))),
@@ -452,11 +469,11 @@ function renderOrders(d) {
 
 function jobDots(jobs) {
   const wrap = el('span', { class: 'dots' });
-  wrap.append(el('span', { class: 'visually-hidden' }, jobs.map((j) => `${JOB_LABELS[j.type]}: ${JOB_STATES[j.status]?.label ?? j.status}`).join('; ')));
+  wrap.append(el('span', { class: 'visually-hidden' }, jobs.map((j) => `${JOB_LABELS[j.type]}: ${DOT_STATES[j.status]?.label ?? j.status}`).join('; ')));
   for (const j of jobs) {
     // An icon rather than a plain dot, so the state reads by shape too, not colour alone.
-    const def = JOB_STATES[j.status] ?? { label: j.status, color: 'var(--cancelled)', icon: 'dash' };
-    const dot = el('span', { class: 'dot', 'aria-hidden': 'true' }, icon(def.icon, def.color));
+    const def = DOT_STATES[j.status] ?? { label: j.status, color: 'var(--cancelled)', icon: 'dash' };
+    const dot = el('span', { class: 'dot', 'aria-hidden': 'true' }, icon(def.icon, def.color, def));
     dot.addEventListener('pointermove', (e) =>
       showTooltip(JOB_LABELS[j.type], [{ color: def.color, value: def.label, label: `${j.attempts} attempt${j.attempts === 1 ? '' : 's'}` }], e.clientX, e.clientY));
     dot.addEventListener('pointerleave', hideTooltip);

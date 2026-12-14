@@ -16,7 +16,7 @@ async def test_place_and_read_an_order(api):
     order = res.json()
     assert res.headers["location"] == f"/orders/{order['id']}"
     assert [j["type"] for j in order["jobs"]] == [
-        "reserve_stock", "send_confirmation_email", "notify_warehouse", "sync_billing"]
+        "reserve_stock", "take_payment", "send_confirmation_email", "notify_warehouse", "sync_billing"]
 
     again = await api.post("/orders", json=order_body(("MUG-001", 1)), headers={"Idempotency-Key": "api-order-1"})
     assert again.status_code == 200
@@ -60,13 +60,14 @@ async def test_stats_after_a_run(api, runtime, run_until_idle):
     stats = (await api.get("/admin/stats", params={"window": "15m"})).json()
 
     assert stats["orders"]["placed"] == 1
-    assert stats["orders"]["byStatus"] == {"processing": 0, "completed": 1, "needs_attention": 0}
+    assert stats["orders"]["byStatus"] == {"processing": 0, "completed": 1, "needs_attention": 0, "cancelled": 0}
+    assert stats["orders"]["revenueCents"] == 1200
     assert stats["orders"]["timeToCompleteMs"]["p50"] is not None
-    assert stats["attempts"]["totals"] == {"succeeded": 4, "retry": 0, "dead": 0}
+    assert stats["attempts"]["totals"] == {"succeeded": 5, "retry": 0, "dead": 0}
     assert stats["backlog"]["total"] == 0
     assert {p["type"]: p["done"] for p in stats["pipeline"]} == {
-        "reserve_stock": 1, "send_confirmation_email": 1, "notify_warehouse": 1, "sync_billing": 1}
-    assert len(stats["workers"]) == 1 and stats["workers"][0]["attempts"] == 4
+        "reserve_stock": 1, "take_payment": 1, "send_confirmation_email": 1, "notify_warehouse": 1, "sync_billing": 1}
+    assert len(stats["workers"]) == 1 and stats["workers"][0]["attempts"] == 5
     assert stats["recentOrders"][0]["status"] == "completed"
     assert stats["deadJobs"] == [] and stats["deadJobsTotal"] == 0
     assert {j["name"] for j in stats["scheduledJobs"]} == {

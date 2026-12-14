@@ -1,13 +1,15 @@
 """Everything the operations dashboard shows.
 
 Sources:
-  pgbaton.outbox        each order's four deliveries: pending, delivered or failed
+  pgbaton.outbox        each order's five deliveries: pending, delivered or failed
   delivery_attempts     every attempt (this app logs them; pgbaton keeps only the latest)
   workers               worker heartbeats
   pgbaton.job_runs ...  scheduled jobs, through pgbaton.jobs.ahealth()
 
 Outbox statuses are shown in the dashboard's vocabulary: delivered -> done,
 failed -> dead, pending -> running while an attempt is in flight, otherwise pending.
+A cancelled order's payment and the jobs after it are cancelled instead (the payment
+of an order cancelled because it was declined shows as declined in its own dots).
 """
 
 from datetime import datetime, timedelta
@@ -16,22 +18,25 @@ from typing import Any
 from pgbaton import jobs
 from psycopg import AsyncConnection
 
-from checkout.orders import JOB_NAMES, derive_order_status, jobs_by_order
+from checkout.orders import AFTER_PAYMENT, JOB_NAMES, TAKE_PAYMENT, derive_order_status, job_status, jobs_by_order
 
 WINDOWS: dict[str, tuple[timedelta, timedelta]] = {
     "15m": (timedelta(minutes=15), timedelta(seconds=30)),
     "1h": (timedelta(hours=1), timedelta(minutes=2)),
     "24h": (timedelta(hours=24), timedelta(minutes=30)),
 }
-JOB_STATES = ["pending", "running", "done", "dead"]
+JOB_STATES = ["pending", "running", "done", "cancelled", "dead"]
 
 
-def _state(message: dict[str, Any] | None) -> str:
-    if message is None or message["status"] == "delivered":
+def _state(order: dict[str, Any], name: str, message: dict[str, Any] | None) -> str:
+    status = job_status(order, name, message)
+    if status in ("skipped", "declined"):
+        return "cancelled" if status == "skipped" else "declined"
+    if status == "delivered":
         return "done"
-    if message["status"] == "failed":
+    if status == "failed":
         return "dead"
-    return "running" if message["running"] else "pending"
+    return "running" if message and message["running"] else "pending"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -76,24 +81,26 @@ async def get_stats(conn: AsyncConnection, *, window: str = "15m", lease_seconds
 
 async def _orders(conn: AsyncConnection, params: dict[str, Any]) -> dict[str, Any]:
     rows = await _rows(conn, """
-        SELECT o.public_id, o.total_cents, o.created_at, o.completed_at,
+        SELECT o.public_id, o.total_cents, o.payment_status, o.created_at, o.completed_at, o.cancelled_at,
                EXISTS (SELECT 1 FROM pgbaton.outbox m WHERE m.key = o.public_id AND m.status = 'failed') AS failed
           FROM orders o WHERE o.created_at >= %(since)s
     """, params)
-    by_status = {"processing": 0, "completed": 0, "needs_attention": 0}
+    by_status = {"processing": 0, "completed": 0, "needs_attention": 0, "cancelled": 0}
     durations = []
     for r in rows:
-        status = derive_order_status(r["completed_at"] is not None, ["failed"] if r["failed"] else [])
+        status = derive_order_status(r["cancelled_at"] is not None, r["completed_at"] is not None,
+                                     ["failed"] if r["failed"] else [])
         by_status[status] += 1
         if r["completed_at"]:
             durations.append(_ms(r["completed_at"] - r["created_at"]))
     attention = (await _rows(conn, """
         SELECT count(DISTINCT m.key) AS n FROM pgbaton.outbox m JOIN orders o ON o.public_id = m.key
-         WHERE m.status = 'failed' AND o.completed_at IS NULL
+         WHERE m.status = 'failed' AND o.completed_at IS NULL AND o.cancelled_at IS NULL
     """))[0]["n"]
     return {
         "placed": len(rows),
-        "revenueCents": sum(r["total_cents"] for r in rows),
+        # Money taken: paid orders only.
+        "revenueCents": sum(r["total_cents"] for r in rows if r["payment_status"] == "paid"),
         "byStatus": by_status,
         "needsAttentionAllTime": attention,
         "timeToCompleteMs": {"p50": _percentile(durations, 50), "p95": _percentile(durations, 95)},
@@ -145,18 +152,20 @@ async def _pipeline(conn: AsyncConnection, params: dict[str, Any]) -> list[dict[
     # A missing message was delivered and later pruned.
     for r in await _rows(conn, """
         SELECT d.name,
-               count(*) FILTER (WHERE m.id IS NULL OR m.status = 'delivered') AS done,
-               count(*) FILTER (WHERE m.status = 'failed') AS dead,
-               count(*) FILTER (WHERE m.status = 'pending' AND r.message_id IS NOT NULL) AS running,
-               count(*) FILTER (WHERE m.status = 'pending' AND r.message_id IS NULL) AS pending
+               count(*) FILTER (WHERE skip) AS cancelled,
+               count(*) FILTER (WHERE NOT skip AND (m.id IS NULL OR m.status = 'delivered')) AS done,
+               count(*) FILTER (WHERE NOT skip AND m.status = 'failed') AS dead,
+               count(*) FILTER (WHERE NOT skip AND m.status = 'pending' AND r.message_id IS NOT NULL) AS running,
+               count(*) FILTER (WHERE NOT skip AND m.status = 'pending' AND r.message_id IS NULL) AS pending
           FROM orders o
          CROSS JOIN unnest(%(names)s::text[]) AS d(name)
           LEFT JOIN pgbaton.outbox m ON m.key = o.public_id AND m.destination = d.name
           LEFT JOIN (SELECT DISTINCT message_id FROM delivery_attempts WHERE finished_at IS NULL) r
                  ON r.message_id = m.id
+         CROSS JOIN LATERAL (SELECT o.cancelled_at IS NOT NULL AND d.name = ANY(%(skippable)s) AS skip) s
          WHERE o.created_at >= %(since)s
          GROUP BY d.name
-    """, {**params, "names": JOB_NAMES}):
+    """, {**params, "names": JOB_NAMES, "skippable": [TAKE_PAYMENT, *AFTER_PAYMENT]}):
         by_name[r["name"]].update({s: r[s] for s in JOB_STATES})
 
     for r in await _rows(conn, """
@@ -217,7 +226,8 @@ async def _recent_failures(conn: AsyncConnection, params: dict[str, Any]) -> lis
 
 async def _recent_orders(conn: AsyncConnection) -> list[dict[str, Any]]:
     orders = await _rows(conn, """
-        SELECT public_id, customer_email, total_cents, currency, created_at, completed_at
+        SELECT public_id, customer_email, total_cents, currency, created_at, completed_at, cancelled_at,
+               cancel_reason, payment_status
           FROM orders ORDER BY id DESC LIMIT 12
     """)
     messages = await jobs_by_order(conn, [o["public_id"] for o in orders])
@@ -227,8 +237,10 @@ async def _recent_orders(conn: AsyncConnection) -> list[dict[str, Any]]:
         out.append({
             "id": o["public_id"], "customerEmail": o["customer_email"], "totalCents": o["total_cents"],
             "currency": o["currency"], "createdAt": _iso(o["created_at"]),
-            "status": derive_order_status(o["completed_at"] is not None, [m["status"] for m in mine.values()]),
-            "jobs": [{"type": name, "status": _state(mine.get(name)),
+            "status": derive_order_status(o["cancelled_at"] is not None, o["completed_at"] is not None,
+                                          [m["status"] for m in mine.values()]),
+            "cancelReason": o["cancel_reason"],
+            "jobs": [{"type": name, "status": _state(o, name, mine.get(name)),
                       "attempts": mine[name]["attempts"] if name in mine else 1}
                      for name in JOB_NAMES],
         })
